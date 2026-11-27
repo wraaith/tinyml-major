@@ -52,6 +52,8 @@ void onSafetyShutoff(int applianceId) {
   Serial.println(" OFF");
   applianceCtrl.turnOff(applianceId);
   notifyBLEApplianceState(applianceId);
+  bleSerial.print("ALERT: Safety shutoff on Appliance ");
+  bleSerial.println(applianceId);
 }
 
 bool checkApplianceState(int applianceId) {

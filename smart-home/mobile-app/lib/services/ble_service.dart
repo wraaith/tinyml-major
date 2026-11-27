@@ -177,10 +177,9 @@ class BleService extends ChangeNotifier {
 
       scanSub = FlutterBluePlus.onScanResults.listen((results) {
         for (final result in results) {
-          final name = result.device.platformName.isNotEmpty
-              ? result.device.platformName
-              : result.advertisementData.advName;
-          if (name.contains('SmartHome')) {
+          final advName = result.advertisementData.advName;
+          final devName = result.device.platformName;
+          if (advName.contains('SmartHome') || devName.contains('SmartHome')) {
             if (!completer.isCompleted) {
               completer.complete(result.device);
             }
@@ -577,8 +576,10 @@ class BleService extends ChangeNotifier {
       return;
     }
 
-    // 2. Safety & Emergency notifications
-    if (line.toUpperCase().contains('EMERGENCY STOP') ||
+    // 2. Proactive safety alerts & emergency notifications
+    if (line.startsWith('ALERT:') ||
+        line.toUpperCase().contains('EMERGENCY STOP') ||
+        line.startsWith('EMERGENCY') ||
         line.contains('SafetyManager:') ||
         line.contains('Safety lock') ||
         line.contains('rejected by safety manager')) {
@@ -586,12 +587,23 @@ class BleService extends ChangeNotifier {
       if (line.toUpperCase().contains('EMERGENCY')) {
         _emergencyActive = true;
       }
+      if (line.startsWith('ALERT:') || line.startsWith('EMERGENCY')) {
+        _lastError = line;
+        _addLog('🚨 $line', LogType.error);
+        if (_connected && !_demoMode) {
+          unawaited(refreshStatus());
+        }
+        return;
+      }
     }
 
     // 3. Command acknowledgment: "OK" or "EXECUTED" or "ERR:..."
     if (line.startsWith('ERR') || line.startsWith('Error')) {
       _lastError = line;
       _addLog('⚠ $line', LogType.error);
+      if (_connected && !_demoMode) {
+        unawaited(refreshStatus());
+      }
       return;
     }
 

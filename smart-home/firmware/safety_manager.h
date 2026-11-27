@@ -312,7 +312,7 @@ private:
 
     for (int i = 0; i < 4; i++) {
       if (applianceSafety[i].isCooldown) {
-        if (now >= applianceSafety[i].cooldownEnd) {
+        if ((long)(now - applianceSafety[i].cooldownEnd) >= 0) {
           applianceSafety[i].isCooldown = false;
           applianceSafety[i].continuousRunTime = 0;
 

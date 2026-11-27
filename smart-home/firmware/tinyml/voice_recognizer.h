@@ -102,20 +102,35 @@ public:
     void update() {
         if (!initialized || !enabled) return;
 
-        // Check for audio buffer overrun
+        // Handle audio buffer overruns cleanly:
+        // Reset rolling classifier state post-warmup so dropped slices do not
+        // corrupt the 2.0 s sliding window with discontinuous audio frames.
         if (AudioCapture::hasOverrun()) {
-            Serial.print("[TinyML Audio] WARNING: Buffer overrun detected (count: ");
-            Serial.print(AudioCapture::getOverrunCount());
-            Serial.println("). Main loop stalled > 500 ms!");
+            uint32_t count = AudioCapture::getOverrunCount();
             AudioCapture::clearOverrun();
+
+            if (sliceCounter >= 0) {
+                run_classifier_init();
+                sliceCounter = -(VM_SLICES_PER_WINDOW);
+
+                static unsigned long lastOverrunWarnTime = 0;
+                unsigned long now = millis();
+                if (now - lastOverrunWarnTime >= 10000UL) {
+                    lastOverrunWarnTime = now;
+                    Serial.print("[TinyML Audio] Overrun (");
+                    Serial.print(count);
+                    Serial.println(" dropped) — reset window warmup.");
+                }
+            }
         }
 
         if (!audioCapture.isSliceReady()) return;
 
+        // Snapshot completed buffer index before clearing buf_ready
+        audioCapture.beginSliceRead();
+
         // Peak audio energy gate: measure signal volume in the slice
         int16_t slicePeak = audioCapture.getSlicePeak();
-
-        audioCapture.consumeSlice();
 
         signal_t signal;
         signal.total_length = audioCapture.getSliceSize();
@@ -123,6 +138,7 @@ public:
 
         ei_impulse_result_t result = {0};
         EI_IMPULSE_ERROR err = run_classifier_continuous(&signal, &result, false);
+        audioCapture.endSliceRead();
 
         if (err != EI_IMPULSE_OK) {
             return;
@@ -290,6 +306,14 @@ private:
             Serial.print(") -> Need ");
             Serial.print((int)(confidenceThreshold * 100));
             Serial.println("%");
+            return;
+        }
+
+        // Ambient listening heartbeat indicator (prints periodically during silence so you know mic is active)
+        static unsigned long lastListeningPrint = 0;
+        if (!debugMode && (now - lastListeningPrint >= 3000) && (now - lastCommandTime >= VM_INFERENCE_COOLDOWN_MS)) {
+            lastListeningPrint = now;
+            Serial.println("[Listening...] (Microphone active, waiting for speech)");
         }
     }
 };

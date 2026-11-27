@@ -30,14 +30,28 @@ void setupBLE();
 void handleBLECommands();
 
 // ============================================================================
-// SAFETY MANAGER CALLBACKS
+// BLE STATE SYNC & SAFETY MANAGER CALLBACKS
 // ============================================================================
+
+void notifyBLEApplianceState(int applianceId) {
+  if (!BLE.connected()) return;
+  Appliance* app = applianceCtrl.getAppliance(applianceId);
+  if (!app) return;
+
+  bleSerial.print("Appliance ");
+  bleSerial.print(app->id);
+  bleSerial.print(": ");
+  bleSerial.print(app->isOn ? "ON (" : "OFF (");
+  bleSerial.print(app->intensity);
+  bleSerial.println("%)");
+}
 
 void onSafetyShutoff(int applianceId) {
   Serial.print("[SafetyManager] Forcing Appliance ");
   Serial.print(applianceId);
   Serial.println(" OFF");
   applianceCtrl.turnOff(applianceId);
+  notifyBLEApplianceState(applianceId);
 }
 
 bool checkApplianceState(int applianceId) {
@@ -109,13 +123,12 @@ void loop() {
     Serial.println("[BLE] Central device connected!");
   } else if (!isConnected && wasConnected) {
     Serial.println("[BLE] Central device disconnected. Re-advertising...");
+    BLE.advertise();
   }
   wasConnected = isConnected;
 
   if (isConnected) {
     handleBLECommands();
-  } else {
-    BLE.advertise();
   }
 
   // Handle USB Serial inputs from computer (test commands)
@@ -126,8 +139,40 @@ void loop() {
 
   if (voiceRecognizer.hasCommand()) {
     ParsedCommand voiceCmd = voiceRecognizer.getCommand();
-    Serial.print("\n>>> [VOICE RECOGNIZED] ");
-    Serial.println(voiceCmd.rawCommand);
+
+    // ---- Smart Toggle: repeat command flips the appliance ----
+    // If "fan on" is said but fan is already ON → turn it OFF (and vice versa).
+    // Makes voice control intuitive: same phrase toggles the device.
+    Appliance* targetApp = applianceCtrl.getAppliance(voiceCmd.applianceId);
+    if (targetApp) {
+      bool isAlreadyOn = targetApp->isOn;
+      bool wantsOn     = (voiceCmd.type == CMD_ON);
+      bool wantsOff    = (voiceCmd.type == CMD_OFF);
+
+      if ((wantsOn && isAlreadyOn) || (wantsOff && !isAlreadyOn)) {
+        // Flip the command and update rawCommand so downstream logs match actual action
+        voiceCmd.type      = isAlreadyOn ? CMD_OFF : CMD_ON;
+        voiceCmd.intensity = isAlreadyOn ? 0 : 100;
+        char origRaw[40];
+        strncpy(origRaw, voiceCmd.rawCommand, sizeof(origRaw) - 1);
+        origRaw[sizeof(origRaw) - 1] = '\0';
+        snprintf(voiceCmd.rawCommand, sizeof(voiceCmd.rawCommand),
+                 "%s->%s", origRaw, isAlreadyOn ? "OFF" : "ON");
+        Serial.print("\n>>> [VOICE TOGGLE] ");
+        Serial.print(voiceCmd.rawCommand);
+        Serial.print(" -> Appliance ");
+        Serial.print(voiceCmd.applianceId);
+        Serial.print(" already ");
+        Serial.print(isAlreadyOn ? "ON" : "OFF");
+        Serial.println(isAlreadyOn ? ", toggling OFF" : ", toggling ON");
+      } else {
+        Serial.print("\n>>> [VOICE RECOGNIZED] ");
+        Serial.println(voiceCmd.rawCommand);
+      }
+    } else {
+      Serial.print("\n>>> [VOICE RECOGNIZED] ");
+      Serial.println(voiceCmd.rawCommand);
+    }
 
     // Feed through the same safety-validated pipeline as BLE commands
     processCommand(voiceCmd);
@@ -270,6 +315,14 @@ void processCommand(ParsedCommand& cmd) {
   // Stage 4: Send response & feedback
   if (success) {
     bleSerial.println("OK");
+    if (cmd.type == CMD_ON || cmd.type == CMD_OFF ||
+        cmd.type == CMD_DIM || cmd.type == CMD_TOGGLE) {
+      notifyBLEApplianceState(cmd.applianceId);
+    } else if (cmd.type == CMD_SCENE || cmd.type == CMD_EMERGENCY_STOP) {
+      for (int i = 1; i <= MAX_APPLIANCES; i++) {
+        notifyBLEApplianceState(i);
+      }
+    }
     Serial.print("  -> [SUCCESS] Actuated: ");
     Serial.println(cmd.rawCommand);
   } else {

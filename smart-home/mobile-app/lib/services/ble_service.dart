@@ -27,18 +27,30 @@ class BleService extends ChangeNotifier {
   bool _connected = false;
   bool _scanning = false;
   bool _reconnecting = false;
+  bool _demoMode = false;
+  bool _scanCancelled = false;
   String _deviceName = '';
   String _statusMessage = 'Tap to scan for SmartHomeCtrl';
   String? _lastError;
+  String? _safetyAlert;
+  bool _emergencyActive = false;
+  DateTime? _lastSyncTime;
 
   bool get isConnected => _connected;
   bool get isScanning => _scanning;
   bool get isReconnecting => _reconnecting;
+  bool get isDemoMode => _demoMode;
   String get deviceName => _deviceName;
   String get statusMessage => _statusMessage;
   String? get lastError => _lastError;
+  String? get safetyAlert => _safetyAlert;
+  bool get emergencyActive => _emergencyActive;
+  DateTime? get lastSyncTime => _lastSyncTime;
 
-  // ── Appliance state ────────────────────────────────────────────────────
+  // ── Appliance state & telemetry (matches firmware safety_manager.h) ─────
+  static const List<int> _currentDrawMa = [500, 800, 1500, 1000];
+  static const int maxTotalCurrentMa = 5000;
+
   final List<Appliance> appliances = [
     Appliance(id: 1, name: 'Light',  icon: 'light'),
     Appliance(id: 2, name: 'Fan',    icon: 'fan'),
@@ -47,6 +59,18 @@ class BleService extends ChangeNotifier {
   ];
 
   int? activeScene;
+
+  int get activeCount => appliances.where((a) => a.isOn).length;
+
+  int get estimatedCurrentMa {
+    int total = 0;
+    for (int i = 0; i < appliances.length; i++) {
+      if (appliances[i].isOn) {
+        total += _currentDrawMa[i];
+      }
+    }
+    return total;
+  }
 
   // ── Log ────────────────────────────────────────────────────────────────
   final List<LogEntry> logEntries = [];
@@ -70,10 +94,60 @@ class BleService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Dismiss the safety alert banner from the dashboard.
+  void dismissSafetyAlert() {
+    _safetyAlert = null;
+    _emergencyActive = false;
+    notifyListeners();
+  }
+
+  /// Enter interactive offline demo mode for UI preview without hardware.
+  void enterDemoMode() {
+    _keepAliveTimer?.cancel();
+    _demoMode = true;
+    _connected = true;
+    _scanning = false;
+    _reconnecting = false;
+    _emergencyActive = false;
+    _safetyAlert = null;
+    _lastError = null;
+    _deviceName = 'SmartHomeCtrl (Demo)';
+    _statusMessage = 'Demo mode active';
+    _lastSyncTime = DateTime.now();
+
+    appliances[0].isOn = true;
+    appliances[0].intensity = 80;
+    appliances[1].isOn = true;
+    appliances[1].intensity = 60;
+    appliances[2].isOn = false;
+    appliances[2].intensity = 0;
+    appliances[3].isOn = false;
+    appliances[3].intensity = 0;
+    activeScene = null;
+
+    _addLog('Entered interactive Demo Mode (no hardware)', LogType.system);
+    notifyListeners();
+  }
+
+  /// Cancel an active BLE scan immediately.
+  Future<void> stopScan() async {
+    if (!_scanning) return;
+    _scanCancelled = true;
+    try {
+      await FlutterBluePlus.stopScan();
+    } catch (_) {}
+    _scanning = false;
+    _statusMessage = 'Scan cancelled. Tap to try again.';
+    _addLog('Scan cancelled by user', LogType.system);
+    notifyListeners();
+  }
+
   /// Start scanning and attempt connection to SmartHomeCtrl.
   Future<void> scanAndConnect() async {
     if (_scanning) return;
 
+    _demoMode = false;
+    _scanCancelled = false;
     _scanning = true;
     _lastError = null;
     _statusMessage = 'Scanning for devices…';
@@ -95,21 +169,52 @@ class BleService extends ChangeNotifier {
         timeout: const Duration(seconds: 15),
       );
 
-      // Listen to scan results
-      bool found = false;
-      await for (final results in FlutterBluePlus.onScanResults) {
+      // onScanResults never closes when scan stops/times out, so race against
+      // isScanning becoming false to guarantee scanAndConnect always terminates.
+      final completer = Completer<BluetoothDevice?>();
+      late final StreamSubscription<List<ScanResult>> scanSub;
+      late final StreamSubscription<bool> scanningSub;
+
+      scanSub = FlutterBluePlus.onScanResults.listen((results) {
         for (final result in results) {
-          if (result.device.platformName.contains('SmartHome')) {
-            found = true;
-            await FlutterBluePlus.stopScan();
-            await _connectToDevice(result.device);
+          final name = result.device.platformName.isNotEmpty
+              ? result.device.platformName
+              : result.advertisementData.advName;
+          if (name.contains('SmartHome')) {
+            if (!completer.isCompleted) {
+              completer.complete(result.device);
+            }
             break;
           }
         }
-        if (found) break;
+      });
+
+      scanningSub = FlutterBluePlus.isScanning
+          .where((scanning) => !scanning)
+          .listen((_) {
+        if (!completer.isCompleted) {
+          completer.complete(null);
+        }
+      });
+
+      BluetoothDevice? targetDevice;
+      try {
+        targetDevice = await completer.future.timeout(
+          const Duration(seconds: 17),
+          onTimeout: () => null,
+        );
+      } finally {
+        await scanSub.cancel();
+        await scanningSub.cancel();
       }
 
-      if (!found) {
+      if (_scanCancelled) {
+        _statusMessage = 'Scan cancelled. Tap to try again.';
+      } else if (targetDevice != null) {
+        await FlutterBluePlus.stopScan();
+        await _connectToDevice(targetDevice);
+      } else {
+        await FlutterBluePlus.stopScan();
         _statusMessage = 'Device not found. Tap to try again.';
         _addLog('Scan complete — SmartHomeCtrl not found', LogType.error);
       }
@@ -281,6 +386,10 @@ class BleService extends ChangeNotifier {
       await _device?.disconnect();
     } catch (_) {}
     _connected = false;
+    _demoMode = false;
+    _emergencyActive = false;
+    _safetyAlert = null;
+    _lastSyncTime = null;
     _device = null;
     _rxChar = null;
     _txChar = null;
@@ -297,6 +406,79 @@ class BleService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Simulate firmware responses locally when running in Demo Mode.
+  void _handleDemoCommand(String command) {
+    final upper = command.trim().toUpperCase();
+    _addLog('→ $command', LogType.sent);
+    _lastSyncTime = DateTime.now();
+
+    if (upper == 'STATUS') {
+      for (final app in appliances) {
+        final stateStr = app.isOn ? 'ON' : 'OFF';
+        _addLog('← Appliance ${app.id}: $stateStr (${app.intensity}%)', LogType.received);
+      }
+    } else if (upper == 'HELP') {
+      _addLog('← ON:<n>, OFF:<n>, DIM:<n>,<p>, TOGGLE:<n>, SCENE:<n>, STATUS, EMERGENCY', LogType.received);
+    } else if (upper == 'EMERGENCY' || upper == 'STOP' || upper == 'PANIC') {
+      _emergencyActive = true;
+      _safetyAlert = 'Demo Emergency Stop triggered — all appliances OFF';
+      _addLog('← EMERGENCY STOP ACTIVATED', LogType.received);
+    } else if (upper.startsWith('ON:')) {
+      final id = int.tryParse(upper.substring(3).trim());
+      if (id != null && id >= 1 && id <= 4) {
+        appliances[id - 1].isOn = true;
+        appliances[id - 1].intensity = 100;
+        activeScene = null;
+      }
+      _addLog('← OK', LogType.received);
+    } else if (upper.startsWith('OFF:')) {
+      final id = int.tryParse(upper.substring(4).trim());
+      if (id != null && id >= 1 && id <= 4) {
+        appliances[id - 1].isOn = false;
+        appliances[id - 1].intensity = 0;
+        activeScene = null;
+      }
+      _addLog('← OK', LogType.received);
+    } else if (upper.startsWith('TOGGLE:')) {
+      final id = int.tryParse(upper.substring(7).trim());
+      if (id != null && id >= 1 && id <= 4) {
+        final app = appliances[id - 1];
+        app.isOn = !app.isOn;
+        app.intensity = app.isOn ? 100 : 0;
+        activeScene = null;
+      }
+      _addLog('← OK', LogType.received);
+    } else if (upper.startsWith('DIM:')) {
+      final parts = upper.substring(4).split(',');
+      if (parts.length == 2) {
+        final id = int.tryParse(parts[0].trim());
+        final pct = int.tryParse(parts[1].trim());
+        if (id != null && pct != null && id >= 1 && id <= 4) {
+          final clamped = pct.clamp(0, 100);
+          appliances[id - 1].intensity = clamped;
+          appliances[id - 1].isOn = clamped > 0;
+          activeScene = null;
+        }
+      }
+      _addLog('← OK', LogType.received);
+    } else if (upper.startsWith('SCENE:')) {
+      final id = int.tryParse(upper.substring(6).trim());
+      if (id != null && id >= 1 && id <= Scene.presets.length) {
+        final scene = Scene.presets[id - 1];
+        for (final entry in scene.states.entries) {
+          appliances[entry.key - 1].intensity = entry.value;
+          appliances[entry.key - 1].isOn = entry.value > 0;
+        }
+        activeScene = id;
+      }
+      _addLog('← OK', LogType.received);
+    } else {
+      _addLog('← OK (simulated)', LogType.received);
+    }
+
+    notifyListeners();
+  }
+
   // ═════════════════════════════════════════════════════════════════════════
   // DATA SEND / RECEIVE
   // ═════════════════════════════════════════════════════════════════════════
@@ -305,6 +487,11 @@ class BleService extends ChangeNotifier {
   /// Handles chunking for BLE MTU (20 bytes).
   /// Throws on failure so callers can decide whether to update UI.
   Future<void> sendCommand(String command) async {
+    if (_demoMode && _connected) {
+      _handleDemoCommand(command);
+      return;
+    }
+
     if (_rxChar == null || !_connected) {
       _addLog('Cannot send — not connected', LogType.error);
       _lastError = 'Not connected to device';
@@ -364,6 +551,12 @@ class BleService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Test hook to verify line-by-line BLE response parsing without platform channels.
+  @visibleForTesting
+  void processIncomingLine(String line) {
+    _parseResponse(line);
+  }
+
   /// Parse all response types from the firmware.
   void _parseResponse(String line) {
     // 1. Appliance status: "Appliance 1: ON (100%)"
@@ -379,11 +572,23 @@ class BleService extends ChangeNotifier {
         final app = appliances[id - 1];
         app.isOn = isOn;
         app.intensity = intensity;
+        _lastSyncTime = DateTime.now();
       }
       return;
     }
 
-    // 2. Command acknowledgment: "OK" or "EXECUTED" or "ERR:..."
+    // 2. Safety & Emergency notifications
+    if (line.toUpperCase().contains('EMERGENCY STOP') ||
+        line.contains('SafetyManager:') ||
+        line.contains('Safety lock') ||
+        line.contains('rejected by safety manager')) {
+      _safetyAlert = line;
+      if (line.toUpperCase().contains('EMERGENCY')) {
+        _emergencyActive = true;
+      }
+    }
+
+    // 3. Command acknowledgment: "OK" or "EXECUTED" or "ERR:..."
     if (line.startsWith('ERR') || line.startsWith('Error')) {
       _lastError = line;
       _addLog('⚠ $line', LogType.error);

@@ -325,14 +325,14 @@ public:
     if (!bleSerial) return;
     
     bleSerial->println("=== AVAILABLE COMMANDS ===");
-    bleSerial->println("ON<n>      - Turn ON appliance n (1-4)");
-    bleSerial->println("OFF<n>     - Turn OFF appliance n (1-4)");
-    bleSerial->println("TOGGLE<n>  - Toggle appliance n (1-4)");
-    bleSerial->println("DIM<n,p>   - Set appliance n to p% (e.g., DIM:1,50)");
-    bleSerial->println("SCENE<n>   - Activate scene n (1-4)");
-    bleSerial->println("STATUS     - Show all appliance states");
-    bleSerial->println("HELP       - Show this help message");
-    bleSerial->println("EMERGENCY  - Emergency stop (all off)");
+    bleSerial->println("ON:<n>      - Turn ON appliance n (1-4)");
+    bleSerial->println("OFF:<n>     - Turn OFF appliance n (1-4)");
+    bleSerial->println("TOGGLE:<n>  - Toggle appliance n (1-4)");
+    bleSerial->println("DIM:<n>,<p> - Set appliance n to p% (e.g., DIM:1,50)");
+    bleSerial->println("SCENE:<n>   - Activate scene n (1-4)");
+    bleSerial->println("STATUS      - Show all appliance states");
+    bleSerial->println("HELP        - Show this help message");
+    bleSerial->println("EMERGENCY   - Emergency stop (all off)");
     bleSerial->println("==========================");
   }
   

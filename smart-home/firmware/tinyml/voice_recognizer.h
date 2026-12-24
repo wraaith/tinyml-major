@@ -58,8 +58,9 @@ private:
     // Diagnostics rate-limiting
     unsigned long   lastHeardTime;
 
-    // Result accumulation — track initial fill period
-    int             sliceCounter;
+    // Result accumulation — low-SRAM quantized MFE ring buffer (3,960 B vs 31,680 B float)
+    int8_t          featureRing[VM_NN_INPUT_FRAME_SIZE];
+    size_t          featuresFilled;
 
     // Rolling VAD peak tracking across all window slices (4 slices = 1.0s)
     int16_t         recentPeaks[VM_SLICES_PER_WINDOW];
@@ -79,6 +80,160 @@ private:
         }
     }
 
+    void resetFeatureState() {
+        ei_dsp_clear_continuous_audio_state();
+        featuresFilled = 0;
+        memset(featureRing, VM_INPUT_ZERO_POINT, sizeof(featureRing));
+    }
+
+    static void safeAlignedFree(void* ptr) {
+        if (ptr) {
+            ei_aligned_free(ptr);
+        }
+    }
+
+    // Element-wise MFE normalization matching speechpy::processing::mfe_normalization()
+    // followed immediately by INT8 input quantization matching compiled model quant0.
+    static int8_t normalizeAndQuantizeMfe(float rawVal) {
+        const float noise = static_cast<float>(VM_NOISE_FLOOR_DB * -1);
+        const float noiseScale = 1.0f / (noise + 12.0f);
+
+        float f = rawVal;
+        if (f < 1e-30f) f = 1e-30f;
+        f = numpy::log10(f) * 10.0f;
+        f = (f + noise) * noiseScale;
+        f = roundf(f * 256.0f) / 256.0f;
+        if (f < 0.0f) f = 0.0f;
+        else if (f > 1.0f) f = 1.0f;
+
+        int32_t q = static_cast<int32_t>(lrintf(f / VM_INPUT_SCALE)) + VM_INPUT_ZERO_POINT;
+        if (q < -128) q = -128;
+        else if (q > 127) q = 127;
+        return static_cast<int8_t>(q);
+    }
+
+    // Low-SRAM continuous inference:
+    // Extracts only the newest slice's MFE frames into a temporary buffer, normalizes &
+    // quantizes straight into the 3,960 B int8 feature ring, frees the temporary buffer,
+    // and then runs EON-compiled TFLite directly — avoiding run_classifier_continuous()'s
+    // two simultaneous 15,840 B float feature matrices (~28 KB saved).
+    bool runLowMemInference(signal_t* signal,
+                            float outScores[VM_LABEL_COUNT],
+                            bool& windowReady,
+                            uint32_t& dspMs,
+                            uint32_t& nnMs,
+                            const char*& errMsg) {
+        windowReady = false;
+        dspMs = 0;
+        nnMs = 0;
+        errMsg = nullptr;
+
+        uint32_t dspStartUs = micros();
+
+        // 250 ms slice @ 16 kHz (20 ms frame / 10 ms stride) yields 24-25 frames (plus overlap margin)
+        static constexpr size_t MAX_SLICE_FRAMES = 28;
+        static constexpr size_t SLICE_BUF_LEN = MAX_SLICE_FRAMES * VM_NUM_FILTERS;
+
+        float* sliceBuf = static_cast<float*>(ei_calloc(SLICE_BUF_LEN, sizeof(float)));
+        if (!sliceBuf) {
+            errMsg = "Out of SRAM allocating MFE slice buffer";
+            return false;
+        }
+
+        ei::matrix_t sliceMatrix(MAX_SLICE_FRAMES, VM_NUM_FILTERS, sliceBuf);
+        matrix_size_t outSize = { 0, 0 };
+        void* dspConfig = ei_default_impulse.impulse->dsp_blocks[0].config;
+
+        int dspErr = extract_mfe_per_slice_features(
+            signal, &sliceMatrix, dspConfig, VM_SAMPLE_RATE_HZ, &outSize
+        );
+        if (dspErr != EIDSP_OK) {
+            ei_free(sliceBuf);
+            errMsg = "extract_mfe_per_slice_features failed";
+            return false;
+        }
+
+        size_t n = outSize.rows * outSize.cols;
+        if (n > SLICE_BUF_LEN || n > VM_NN_INPUT_FRAME_SIZE) {
+            ei_free(sliceBuf);
+            errMsg = "MFE slice output exceeded ring capacity";
+            return false;
+        }
+
+        if (n > 0) {
+            // extract_mfe_run_slice() rolls output_matrix backward and writes newest frames at the tail
+            const float* src = sliceBuf + (SLICE_BUF_LEN - n);
+            if (n < VM_NN_INPUT_FRAME_SIZE) {
+                memmove(featureRing, featureRing + n, VM_NN_INPUT_FRAME_SIZE - n);
+            }
+            size_t dstOffset = VM_NN_INPUT_FRAME_SIZE - n;
+            for (size_t i = 0; i < n; i++) {
+                featureRing[dstOffset + i] = normalizeAndQuantizeMfe(src[i]);
+            }
+            featuresFilled += n;
+            if (featuresFilled > VM_NN_INPUT_FRAME_SIZE) {
+                featuresFilled = VM_NN_INPUT_FRAME_SIZE;
+            }
+        }
+
+        // Release temporary MFE buffer BEFORE allocating TFLite tensor arena
+        ei_free(sliceBuf);
+        dspMs = (micros() - dspStartUs) / 1000UL;
+
+        if (featuresFilled < VM_NN_INPUT_FRAME_SIZE) {
+            return true; // Still warming up initial 1.0 s window
+        }
+
+        windowReady = true;
+        uint32_t nnStartUs = micros();
+
+        TfLiteStatus status = tflite_learn_1199994_9_init(&ei_aligned_calloc);
+        if (status != kTfLiteOk) {
+            tflite_learn_1199994_9_reset(&safeAlignedFree);
+            errMsg = "tflite_learn_1199994_9_init failed (out of SRAM for arena)";
+            return false;
+        }
+
+        TfLiteTensor inputTensor = {};
+        if (tflite_learn_1199994_9_input(0, &inputTensor) != kTfLiteOk ||
+            !inputTensor.data.int8 ||
+            inputTensor.bytes != VM_NN_INPUT_FRAME_SIZE) {
+            tflite_learn_1199994_9_reset(&safeAlignedFree);
+            errMsg = "tflite input tensor mismatch";
+            return false;
+        }
+
+        memcpy(inputTensor.data.int8, featureRing, VM_NN_INPUT_FRAME_SIZE);
+
+        if (tflite_learn_1199994_9_invoke() != kTfLiteOk) {
+            tflite_learn_1199994_9_reset(&safeAlignedFree);
+            errMsg = "tflite_learn_1199994_9_invoke failed";
+            return false;
+        }
+
+        TfLiteTensor outputTensor = {};
+        if (tflite_learn_1199994_9_output(0, &outputTensor) != kTfLiteOk ||
+            !outputTensor.data.int8 ||
+            outputTensor.bytes < VM_LABEL_COUNT) {
+            tflite_learn_1199994_9_reset(&safeAlignedFree);
+            errMsg = "tflite output tensor mismatch";
+            return false;
+        }
+
+        float outScale = (outputTensor.params.scale > 0.0f)
+            ? outputTensor.params.scale
+            : VM_OUTPUT_SCALE;
+        int32_t outZero = outputTensor.params.zero_point;
+
+        for (int i = 0; i < VM_LABEL_COUNT; i++) {
+            outScores[i] = (static_cast<int32_t>(outputTensor.data.int8[i]) - outZero) * outScale;
+        }
+
+        tflite_learn_1199994_9_reset(&safeAlignedFree);
+        nnMs = (micros() - nnStartUs) / 1000UL;
+        return true;
+    }
+
 public:
     VoiceRecognizer()
         : initialized(false)
@@ -89,11 +244,12 @@ public:
         , lastWordTime(0)
         , hasHeardWord(false)
         , lastHeardTime(0)
-        , sliceCounter(-(VM_SLICES_PER_WINDOW))
+        , featuresFilled(0)
         , peakIndex(0)
         , commandReady(false)
         , debugMode(false)
     {
+        memset(featureRing, VM_INPUT_ZERO_POINT, sizeof(featureRing));
         clearPeaks();
     }
 
@@ -102,7 +258,7 @@ public:
     // ========================================================================
 
     bool begin() {
-        run_classifier_init();
+        resetFeatureState();
 
         if (!audioCapture.begin(EI_CLASSIFIER_SLICE_SIZE)) {
             return false;
@@ -111,7 +267,6 @@ public:
         AudioCapture::clearOverrun();
         stitcher.reset();
         confidenceThreshold = VM_CONFIDENCE_THRESHOLD;
-        sliceCounter        = -(VM_SLICES_PER_WINDOW);
         clearPeaks();
         lastCommandTime     = 0;
         hasEmittedCommand   = false;
@@ -143,15 +298,14 @@ public:
         stitcher.checkTimeout(millis());
 
         // Handle audio buffer overruns cleanly:
-        // Reset rolling classifier state post-warmup so dropped slices do not
+        // Reset rolling feature ring post-warmup so dropped slices do not
         // corrupt the 1.0 s sliding window with discontinuous audio frames.
         if (AudioCapture::hasOverrun()) {
             uint32_t count = AudioCapture::getOverrunCount();
             AudioCapture::clearOverrun();
 
-            if (sliceCounter >= 0) {
-                run_classifier_init();
-                sliceCounter = -(VM_SLICES_PER_WINDOW);
+            if (featuresFilled >= VM_NN_INPUT_FRAME_SIZE) {
+                resetFeatureState();
                 clearPeaks();
 
                 static unsigned long lastOverrunWarnTime = 0;
@@ -184,29 +338,26 @@ public:
         signal.total_length = audioCapture.getSliceSize();
         signal.get_data     = &AudioCapture::getSignalData;
 
-        ei_impulse_result_t result = {0};
-        EI_IMPULSE_ERROR err = run_classifier_continuous(&signal, &result, false);
+        float rawScores[VM_LABEL_COUNT] = { 0 };
+        bool windowReady = false;
+        uint32_t dspMs = 0;
+        uint32_t nnMs = 0;
+        const char* errMsg = nullptr;
 
-        if (err != EI_IMPULSE_OK) {
+        if (!runLowMemInference(&signal, rawScores, windowReady, dspMs, nnMs, errMsg)) {
             static unsigned long lastErrTime = 0;
             unsigned long now = millis();
             if (now - lastErrTime >= 5000UL) {
                 lastErrTime = now;
-                Serial.print("[TinyML] ERR: run_classifier_continuous failed (code ");
-                Serial.print((int)err);
-                Serial.println(")");
-                if (err == EI_IMPULSE_TFLITE_ARENA_ALLOC_FAILED || err == EI_IMPULSE_ALLOC_FAILED) {
-                    Serial.println("[TinyML] HINT: Out of SRAM for tensor arena (exp-33 arena is 162-173 KB on 256 KB MCU).");
-                }
+                Serial.print("[TinyML] ERR: ");
+                Serial.println(errMsg ? errMsg : "inference failed");
             }
             return;
         }
 
-        sliceCounter++;
-
-        // Wait until circular rolling buffer has filled initial slices
-        if (sliceCounter >= 0) {
-            processResult(result, vadPeak, slicePeak);
+        // Wait until rolling quantized MFE buffer has filled initial 99 frames (1.0 s)
+        if (windowReady) {
+            processResult(rawScores, dspMs, nnMs, vadPeak, slicePeak);
         }
     }
 
@@ -269,17 +420,11 @@ private:
     // RESULT PROCESSING & WORD-TO-COMMAND STITCHING
     // ========================================================================
 
-    void processResult(const ei_impulse_result_t& result, int16_t vadPeak, int16_t slicePeak) {
+    void processResult(const float rawScores[VM_LABEL_COUNT], uint32_t dspMs, uint32_t nnMs, int16_t vadPeak, int16_t slicePeak) {
         unsigned long now = millis();
 
         // Check stitch window timeout on every inference slice
         stitcher.checkTimeout(now);
-
-        // Raw scores from current slice (7 classes)
-        float rawScores[VM_LABEL_COUNT];
-        for (int i = 0; i < VM_LABEL_COUNT; i++) {
-            rawScores[i] = result.classification[i].value;
-        }
 
         // Live debug stream (when toggled on with 'd' in Serial Monitor)
         if (debugMode) {
@@ -297,9 +442,9 @@ private:
             Serial.print(") | Stitch: ");
             Serial.print(stitcher.isWaitingForAction() ? VM_LABELS[stitcher.getPendingDeviceLabel()] : "IDLE");
             Serial.print(" | DSP: ");
-            Serial.print(result.timing.dsp);
+            Serial.print(dspMs);
             Serial.print("ms NN: ");
-            Serial.print(result.timing.classification);
+            Serial.print(nnMs);
             Serial.println("ms");
         }
 
@@ -394,9 +539,9 @@ private:
                 Serial.print(" | Peak: ");
                 Serial.print(vadPeak);
                 Serial.print(" | DSP: ");
-                Serial.print(result.timing.dsp);
+                Serial.print(dspMs);
                 Serial.print("ms, NN: ");
-                Serial.print(result.timing.classification);
+                Serial.print(nnMs);
                 Serial.println("ms");
             }
             return;

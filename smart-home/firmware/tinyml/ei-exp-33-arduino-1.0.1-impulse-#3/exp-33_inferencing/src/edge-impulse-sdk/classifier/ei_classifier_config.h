@@ -49,6 +49,13 @@
     #define EI_CLASSIFIER_TFLITE_LOAD_CMSIS_NN_SOURCES  1
 #endif
 
+// Override for Arduino Nano 33 BLE Sense (256 KB SRAM):
+// exp-33 MobileNetV2 tensor arena is 173,472 B with CMSIS-NN vs 126,432 B without.
+// Disabling CMSIS-NN saves 47 KB SRAM so the model fits alongside ArduinoBLE + Mbed OS.
+#ifndef EI_CLASSIFIER_TFLITE_ENABLE_CMSIS_NN
+#define EI_CLASSIFIER_TFLITE_ENABLE_CMSIS_NN          0
+#endif
+
 #ifndef EI_CLASSIFIER_TFLITE_ENABLE_CMSIS_NN
 #if defined(__MBED__)
     #include "mbed_version.h"

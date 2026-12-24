@@ -27,15 +27,26 @@ RESET = "\033[0m"
 
 def find_board_port(preferred="COM5"):
     ports = list(list_ports.comports())
-    # First check preferred port
+    # 1. Explicit CLI override if provided
+    if len(sys.argv) > 1 and sys.argv[1].upper().startswith("COM"):
+        return sys.argv[1].upper()
+    # 2. Check Arduino USB VID (0x2341 — Nano 33 BLE Sense Rev2)
     for p in ports:
-        if p.device.upper() == preferred.upper():
+        if p.vid == 0x2341:
             return p.device
-    # Next check for Arduino or Nano in description
+    # 3. Check description keywords
     for p in ports:
         desc = (p.description or "").lower()
         if "arduino" in desc or "nano" in desc or "mbed" in desc:
             return p.device
+    # 4. Check preferred port
+    for p in ports:
+        if p.device.upper() == preferred.upper():
+            return p.device
+    # 5. Fall back to single USB serial device if present
+    usb_ports = [p for p in ports if "usb serial" in (p.description or "").lower()]
+    if len(usb_ports) == 1:
+        return usb_ports[0].device
     return preferred
 
 def main():

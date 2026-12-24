@@ -104,6 +104,9 @@ using namespace tflite;
 using namespace tflite::ops;
 using namespace tflite::ops::micro;
 
+// Reserve tensor arena statically in .bss to avoid heap fragmentation on Nano 33 BLE (256 KB SRAM)
+#define EI_CLASSIFIER_ALLOCATION_STATIC 1
+
 namespace {
 
 #if defined(EI_CLASSIFIER_ALLOCATION_STATIC_HIMAX) || defined(EI_CLASSIFIER_ALLOCATION_STATIC_HIMAX_GNU)
@@ -5982,7 +5985,7 @@ TfLiteStatus tflite_learn_1199994_9_init( void*(*alloc_fnc)(size_t,size_t) ) {
   tensor_boundary = tensor_arena;
   current_location = tensor_arena + kTensorArenaSize;
 
-  EonMicroContext micro_context_;
+  static EonMicroContext micro_context_;
   
   // Set microcontext as the context ptr
   ctx.impl_ = static_cast<void*>(&micro_context_);
@@ -6056,11 +6059,22 @@ TfLiteStatus tflite_learn_1199994_9_output(int index, TfLiteTensor *tensor) {
   return kTfLiteOk;
 }
 
+typedef void (*ei_nn_yield_fn_t)(void);
+static ei_nn_yield_fn_t g_nn_yield_cb = nullptr;
+
+extern "C" void ei_set_nn_yield_cb(ei_nn_yield_fn_t cb) {
+  g_nn_yield_cb = cb;
+}
+
 TfLiteStatus tflite_learn_1199994_9_invoke() {
   for (size_t i = 0; i < 66; ++i) {
     ResetTensors();
 
     TfLiteStatus status = registrations[used_ops[i]].invoke(&ctx, &tflNodes[i]);
+
+    if (g_nn_yield_cb) {
+      g_nn_yield_cb();
+    }
 
 #if EI_CLASSIFIER_PRINT_STATE
     ei_printf("layer %lu\n", i);
@@ -6126,6 +6140,16 @@ TfLiteStatus tflite_learn_1199994_9_invoke() {
     }
   }
   return kTfLiteOk;
+}
+
+// Expose the idle static arena so VoiceRecognizer can borrow it as a zero-heap MFE scratch buffer
+// before tflite_learn_1199994_9_init() zeroes it for inference.
+extern "C" uint8_t* ei_get_static_tensor_arena(void) {
+  return tensor_arena;
+}
+
+extern "C" size_t ei_get_static_tensor_arena_size(void) {
+  return static_cast<size_t>(kTensorArenaSize);
 }
 
 TfLiteStatus tflite_learn_1199994_9_reset( void (*free_fnc)(void* ptr) ) {

@@ -16,6 +16,7 @@
 
 #include <Arduino.h>
 #include <stdarg.h>
+#include <malloc.h>
 #include "voice_model.h"
 
 #if TINYML_MODEL_ENABLED
@@ -25,6 +26,12 @@
     #define EI_CLASSIFIER_SLICES_PER_MODEL_WINDOW  VM_SLICES_PER_WINDOW
 
     #include <exp-33_inferencing.h>
+
+    // Static tensor_arena scratch & cooperative yield helpers (defined in tflite_learn_1199994_9_compiled.cpp)
+    typedef void (*ei_nn_yield_fn_t)(void);
+    extern "C" uint8_t* ei_get_static_tensor_arena(void);
+    extern "C" size_t   ei_get_static_tensor_arena_size(void);
+    extern "C" void     ei_set_nn_yield_cb(ei_nn_yield_fn_t cb);
 #endif
 
 #include "audio_capture.h"
@@ -92,6 +99,38 @@ private:
         }
     }
 
+    static size_t probeMaxContiguousHeap() {
+        size_t lo = 0;
+        size_t hi = 196608;
+        while (lo + 256 < hi) {
+            size_t mid = (lo + hi) / 2;
+            void* p = malloc(mid);
+            if (p) {
+                free(p);
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    static void printHeapStats(const char* tag) {
+        struct mallinfo mi = mallinfo();
+        size_t maxBlk = probeMaxContiguousHeap();
+        Serial.print("[Heap ");
+        Serial.print(tag);
+        Serial.print("] maxBlock=");
+        Serial.print((unsigned long)maxBlk);
+        Serial.print(" B | arena=");
+        Serial.print((unsigned long)mi.arena);
+        Serial.print(" | used=");
+        Serial.print((unsigned long)mi.uordblks);
+        Serial.print(" | free=");
+        Serial.print((unsigned long)mi.fordblks);
+        Serial.println(" B");
+    }
+
     // Element-wise MFE normalization matching speechpy::processing::mfe_normalization()
     // followed immediately by INT8 input quantization matching compiled model quant0.
     static int8_t normalizeAndQuantizeMfe(float rawVal) {
@@ -118,6 +157,7 @@ private:
     // and then runs EON-compiled TFLite directly — avoiding run_classifier_continuous()'s
     // two simultaneous 15,840 B float feature matrices (~28 KB saved).
     bool runLowMemInference(signal_t* signal,
+                            int16_t vadPeak,
                             float outScores[VM_LABEL_COUNT],
                             bool& windowReady,
                             uint32_t& dspMs,
@@ -134,7 +174,19 @@ private:
         static constexpr size_t MAX_SLICE_FRAMES = 28;
         static constexpr size_t SLICE_BUF_LEN = MAX_SLICE_FRAMES * VM_NUM_FILTERS;
 
-        float* sliceBuf = static_cast<float*>(ei_calloc(SLICE_BUF_LEN, sizeof(float)));
+        // Borrow the idle static tensor_arena (cleared by memset in tflite_learn_1199994_9_init())
+        // to avoid allocating 4,480 B on the tight heap during MFE extraction.
+        const size_t sliceBufBytes = SLICE_BUF_LEN * sizeof(float);
+        bool borrowedArena = false;
+        float* sliceBuf = nullptr;
+        uint8_t* staticArena = ei_get_static_tensor_arena();
+        if (staticArena && ei_get_static_tensor_arena_size() >= sliceBufBytes) {
+            sliceBuf = reinterpret_cast<float*>(staticArena);
+            memset(sliceBuf, 0, sliceBufBytes);
+            borrowedArena = true;
+        } else {
+            sliceBuf = static_cast<float*>(ei_calloc(SLICE_BUF_LEN, sizeof(float)));
+        }
         if (!sliceBuf) {
             errMsg = "Out of SRAM allocating MFE slice buffer";
             return false;
@@ -148,14 +200,14 @@ private:
             signal, &sliceMatrix, dspConfig, VM_SAMPLE_RATE_HZ, &outSize
         );
         if (dspErr != EIDSP_OK) {
-            ei_free(sliceBuf);
+            if (!borrowedArena) ei_free(sliceBuf);
             errMsg = "extract_mfe_per_slice_features failed";
             return false;
         }
 
         size_t n = outSize.rows * outSize.cols;
         if (n > SLICE_BUF_LEN || n > VM_NN_INPUT_FRAME_SIZE) {
-            ei_free(sliceBuf);
+            if (!borrowedArena) ei_free(sliceBuf);
             errMsg = "MFE slice output exceeded ring capacity";
             return false;
         }
@@ -176,20 +228,50 @@ private:
             }
         }
 
-        // Release temporary MFE buffer BEFORE allocating TFLite tensor arena
-        ei_free(sliceBuf);
+        // Release temporary MFE buffer BEFORE initializing TFLite tensor arena
+        if (!borrowedArena) ei_free(sliceBuf);
         dspMs = (micros() - dspStartUs) / 1000UL;
 
         if (featuresFilled < VM_NN_INPUT_FRAME_SIZE) {
             return true; // Still warming up initial 1.0 s window
         }
 
+        // Keep rolling feature ring intact while ignoring short non-speech blips.
+        // Skip invoking the ~2.1s MobileNetV2 NN during silence so BLE/Serial stay instant.
+        if (vadPeak < VM_MIN_SPEECH_PEAK) {
+            static unsigned long lastQuietLog = 0;
+            unsigned long now = millis();
+            if (debugMode && (now - lastQuietLog >= 1000UL)) {
+                lastQuietLog = now;
+                Serial.print("[VAD idle] Peak: ");
+                Serial.print(vadPeak);
+                Serial.print(" < ");
+                Serial.print(VM_MIN_SPEECH_PEAK);
+                Serial.print(" | DSP: ");
+                Serial.print(dspMs);
+                Serial.println("ms (BLE responsive)");
+            } else if (!debugMode && (now - lastQuietLog >= 3000UL)) {
+                lastQuietLog = now;
+                Serial.println("[Listening...] (Say \"light on\", \"light off\", \"fan on\", or \"fan off\")");
+            }
+            return true;
+        }
+
         windowReady = true;
+        Serial.print("[TinyML] Speech detected (Peak ");
+        Serial.print(vadPeak);
+        Serial.println(") - inferring...");
         uint32_t nnStartUs = micros();
 
         TfLiteStatus status = tflite_learn_1199994_9_init(&ei_aligned_calloc);
         if (status != kTfLiteOk) {
             tflite_learn_1199994_9_reset(&safeAlignedFree);
+            static unsigned long lastHeapLog = 0;
+            unsigned long now = millis();
+            if (now - lastHeapLog >= 5000UL) {
+                lastHeapLog = now;
+                printHeapStats("pre-arena OOM");
+            }
             errMsg = "tflite_learn_1199994_9_init failed (out of SRAM for arena)";
             return false;
         }
@@ -231,6 +313,21 @@ private:
 
         tflite_learn_1199994_9_reset(&safeAlignedFree);
         nnMs = (micros() - nnStartUs) / 1000UL;
+        if (!debugMode) {
+            int topIdx = 0;
+            for (int i = 1; i < VM_LABEL_COUNT; i++) {
+                if (outScores[i] > outScores[topIdx]) topIdx = i;
+            }
+            Serial.print("[TinyML] Done in ");
+            Serial.print(nnMs);
+            Serial.print("ms (DSP ");
+            Serial.print(dspMs);
+            Serial.print("ms) | top: \"");
+            Serial.print(VM_LABELS[topIdx]);
+            Serial.print("\" ");
+            Serial.print((int)(outScores[topIdx] * 100));
+            Serial.println("%");
+        }
         return true;
     }
 
@@ -278,6 +375,9 @@ public:
         initialized         = true;
         return true;
     }
+
+    static void setYieldCallback(void (*cb)()) { ei_set_nn_yield_cb(cb); }
+    static void printHeap(const char* tag) { printHeapStats(tag); }
 
     void end() {
         if (initialized) {
@@ -344,7 +444,7 @@ public:
         uint32_t nnMs = 0;
         const char* errMsg = nullptr;
 
-        if (!runLowMemInference(&signal, rawScores, windowReady, dspMs, nnMs, errMsg)) {
+        if (!runLowMemInference(&signal, vadPeak, rawScores, windowReady, dspMs, nnMs, errMsg)) {
             static unsigned long lastErrTime = 0;
             unsigned long now = millis();
             if (now - lastErrTime >= 5000UL) {
@@ -357,6 +457,13 @@ public:
 
         // Wait until rolling quantized MFE buffer has filled initial 99 frames (1.0 s)
         if (windowReady) {
+            // Long non-CMSIS-NN inference inevitably drops slices; clear stale audio so the
+            // next utterance gets a clean contiguous 1.0 s window instead of looping overrun resets.
+            if (AudioCapture::hasOverrun()) {
+                AudioCapture::clearOverrun();
+                resetFeatureState();
+                clearPeaks();
+            }
             processResult(rawScores, dspMs, nnMs, vadPeak, slicePeak);
         }
     }
@@ -615,6 +722,8 @@ public:
     bool isInitialized() const { return false; }
     void setDebug(bool dbg) { (void)dbg; }
     bool isDebug() const { return false; }
+    static void setYieldCallback(void (*cb)()) { (void)cb; }
+    static void printHeap(const char* tag) { (void)tag; }
     void adjustThreshold(float delta) { (void)delta; }
     float getThreshold() const { return 0.0f; }
     void printThresholds() const {}

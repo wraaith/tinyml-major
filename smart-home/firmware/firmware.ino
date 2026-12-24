@@ -28,6 +28,7 @@ void handleSerialCommands();
 void processCommand(ParsedCommand& cmd);
 void setupBLE();
 void handleBLECommands();
+void serviceNonVoiceTasks();
 
 // ============================================================================
 // BLE STATE SYNC & SAFETY MANAGER CALLBACKS
@@ -113,6 +114,7 @@ void setup() {
     Serial.println("[TinyML] WARNING: Voice recognition failed to initialize!");
     Serial.println("  -> BLE control is still available");
   } else {
+    voiceRecognizer.setYieldCallback(serviceNonVoiceTasks);
     voiceRecognizer.setDebug(false); // Live hearing feedback is automatic; press 'd' for raw stream
     Serial.println("[TinyML] Voice Recognition: ACTIVE & LISTENING (Two-Word Stitching)");
     Serial.print("[TinyML] Model: ");
@@ -151,7 +153,11 @@ void setup() {
 // MAIN LOOP
 // ============================================================================
 
-void loop() {
+void serviceNonVoiceTasks() {
+  static bool inService = false;
+  if (inService) return;
+  inService = true;
+
   // Update BLE serial TX/RX buffers
   bleSerial.update();
 
@@ -173,6 +179,16 @@ void loop() {
 
   // Handle USB Serial inputs from computer (test commands)
   handleSerialCommands();
+
+  // Run safety checks periodically
+  safetyMgr.loop();
+
+  inService = false;
+}
+
+void loop() {
+  // Keep BLE, Serial, and safety active at all times
+  serviceNonVoiceTasks();
 
   // ---- TinyML Voice Recognition ----
   voiceRecognizer.update();
@@ -204,9 +220,6 @@ void loop() {
     // Feed through the same safety-validated pipeline as BLE commands
     processCommand(voiceCmd);
   }
-
-  // Run safety checks periodically
-  safetyMgr.loop();
 }
 
 // ============================================================================
@@ -302,6 +315,7 @@ void handleSerialCommands() {
       Serial.print("  BLE TX Dropped: "); Serial.print(bleSerial.getDroppedBytes()); Serial.println(" bytes");
       Serial.print("  Voice Init: "); Serial.print(voiceRecognizer.isInitialized() ? "YES" : "NO");
       Serial.print(" | Word Thresh: "); Serial.print((int)(voiceRecognizer.getThreshold() * 100)); Serial.println("%");
+      VoiceRecognizer::printHeap("status");
       Serial.println("--------------------------------\n");
     } else if (c == 'c' || c == 'C') {
       ParsedCommand cmd;

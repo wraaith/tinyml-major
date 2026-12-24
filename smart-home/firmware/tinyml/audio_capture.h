@@ -33,14 +33,18 @@ typedef struct {
 class AudioCapture {
 private:
     static inference_t inference;
-    static int16_t*    sampleBuffer;
     static uint32_t    pdmReadMaxBytes;
     static bool        recordReady;
     static volatile uint8_t  readyBufIdx;
     static uint8_t           activeReadBuf;
     static volatile uint32_t overrunCount;
 
-    // PDM callback — ISR context, keep it fast
+    // Small PDM DMA chunk size keeps PDMDoubleBuffer at 2 x 512 B (16 ms/IRQ @ 16 kHz)
+    // instead of 2 x 4,000 B (saves ~7 KB SRAM and avoids realloc growth fragmentation).
+    static constexpr uint32_t PDM_CHUNK_BYTES = 512;
+
+    // PDM callback — ISR context, read straight into the active ping-pong buffer
+    // to eliminate the separate 4,000 B intermediate sampleBuffer.
     static void pdmDataReadyCallback() {
         while (PDM.available() > 0) {
             int bytesAvailable = PDM.available();
@@ -48,24 +52,35 @@ private:
                 bytesAvailable = (int)pdmReadMaxBytes;
             }
 
-            int bytesRead = PDM.read((char *)sampleBuffer, bytesAvailable);
+            if (!recordReady) {
+                int16_t discard[32];
+                int chunk = bytesAvailable < (int)sizeof(discard) ? bytesAvailable : (int)sizeof(discard);
+                chunk &= ~1;
+                if (chunk <= 0 || PDM.read((char *)discard, chunk) <= 0) break;
+                continue;
+            }
+
+            int spaceBytes = (int)((inference.n_samples - inference.buf_count) * sizeof(int16_t));
+            int toRead = bytesAvailable < spaceBytes ? bytesAvailable : spaceBytes;
+            toRead &= ~1; // preserve whole 16-bit samples
+            if (toRead <= 0) break;
+
+            int bytesRead = PDM.read(
+                (char *)&inference.buffers[inference.buf_select][inference.buf_count],
+                toRead
+            );
             if (bytesRead <= 0) break;
 
-            if (!recordReady) continue;
+            inference.buf_count += (uint32_t)(bytesRead / 2);
 
-            int samplesRead = bytesRead / 2; // 16-bit samples
-            for (int i = 0; i < samplesRead; i++) {
-                inference.buffers[inference.buf_select][inference.buf_count++] = sampleBuffer[i];
-
-                if (inference.buf_count >= inference.n_samples) {
-                    if (inference.buf_ready == 1) {
-                        overrunCount++;
-                    }
-                    readyBufIdx = inference.buf_select;
-                    inference.buf_select ^= 1;   // Swap buffer
-                    inference.buf_count = 0;
-                    inference.buf_ready = 1;
+            if (inference.buf_count >= inference.n_samples) {
+                if (inference.buf_ready == 1) {
+                    overrunCount++;
                 }
+                readyBufIdx = inference.buf_select;
+                inference.buf_select ^= 1;   // Swap buffer
+                inference.buf_count = 0;
+                inference.buf_ready = 1;
             }
         }
     }
@@ -83,21 +98,12 @@ public:
         inference.buffers[1] = (int16_t *)malloc(sliceSize * sizeof(int16_t));
         if (!inference.buffers[1]) {
             free(inference.buffers[0]);
+            inference.buffers[0] = nullptr;
             Serial.println("AudioCapture: Failed to allocate buffer 1");
             return false;
         }
 
-        // Temp buffer sized to half-slice PDM DMA chunk (saves RAM vs full slice)
-        uint32_t halfSlice = sliceSize >> 1;
-        if (halfSlice == 0) halfSlice = 1;
-        pdmReadMaxBytes = halfSlice * sizeof(int16_t);
-        sampleBuffer = (int16_t *)malloc(pdmReadMaxBytes);
-        if (!sampleBuffer) {
-            free(inference.buffers[0]);
-            free(inference.buffers[1]);
-            Serial.println("AudioCapture: Failed to allocate sample buffer");
-            return false;
-        }
+        pdmReadMaxBytes = PDM_CHUNK_BYTES;
 
         inference.buf_select = 0;
         inference.buf_count  = 0;
@@ -106,11 +112,15 @@ public:
         readyBufIdx          = 0;
         activeReadBuf        = 0;
 
-        // Configure PDM
+        // Configure PDM (512 B matches DEFAULT_PDM_BUFFER_SIZE, avoiding realloc fragmentation)
         PDM.onReceive(pdmDataReadyCallback);
-        PDM.setBufferSize(pdmReadMaxBytes);  // Matches Edge Impulse official continuous example (half slice)
+        PDM.setBufferSize(pdmReadMaxBytes);
 
         if (!PDM.begin(1, VM_SAMPLE_RATE_HZ)) {
+            free(inference.buffers[0]);
+            free(inference.buffers[1]);
+            inference.buffers[0] = nullptr;
+            inference.buffers[1] = nullptr;
             Serial.println("AudioCapture: PDM.begin() failed!");
             return false;
         }
@@ -172,7 +182,6 @@ public:
         PDM.end();
         if (inference.buffers[0]) { free(inference.buffers[0]); inference.buffers[0] = nullptr; }
         if (inference.buffers[1]) { free(inference.buffers[1]); inference.buffers[1] = nullptr; }
-        if (sampleBuffer) { free(sampleBuffer); sampleBuffer = nullptr; }
         Serial.println("AudioCapture: Stopped");
     }
 
@@ -186,7 +195,6 @@ public:
 
 // Static member definitions
 inference_t AudioCapture::inference = {};
-int16_t*    AudioCapture::sampleBuffer = nullptr;
 uint32_t    AudioCapture::pdmReadMaxBytes = 0;
 bool        AudioCapture::recordReady  = false;
 volatile uint8_t  AudioCapture::readyBufIdx   = 0;

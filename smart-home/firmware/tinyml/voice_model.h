@@ -111,7 +111,7 @@ static const char* VM_LABELS[VM_LABEL_COUNT] = {
 // WORD DETECTION & TWO-WORD COMMAND STITCHING THRESHOLDS
 // ============================================================================
 
-#define VM_CONFIDENCE_THRESHOLD    0.70f       // Per-word confidence gate (tunable 45%-95% via +/-)
+#define VM_CONFIDENCE_THRESHOLD    0.60f       // Per-word confidence gate (tunable 45%-95% via +/-)
 #define VM_MIN_SEPARATION_MARGIN   0.18f       // Winner must outscore runner-up command word by 18%
 #define VM_MAX_NON_CMD_SUM         0.35f       // background_noise + random + silence <= 35%
 #define VM_RANDOM_CANCEL_THRESHOLD 0.75f       // Strong "random" speech cancels a pending device word
@@ -120,7 +120,7 @@ static const char* VM_LABELS[VM_LABEL_COUNT] = {
 // Timing / Debounce / Stitching Window
 #define VM_SAME_WORD_COOLDOWN_MS   900         // Suppress duplicate firing of the same word across slices
 #define VM_WORD_SWITCH_COOLDOWN_MS 200         // Minimum gap before latching a different word (e.g. light -> on)
-#define VM_STITCH_TIMEOUT_MS       2500        // Max pause allowed between device word and action word
+#define VM_STITCH_TIMEOUT_MS       8000        // Max pause between device & action word (accounts for ~2.1s inference + 1s warmup)
 #define VM_INFERENCE_COOLDOWN_MS   1200        // Post-command lockout after emitting a stitched command
 
 // Microphone hardware gain

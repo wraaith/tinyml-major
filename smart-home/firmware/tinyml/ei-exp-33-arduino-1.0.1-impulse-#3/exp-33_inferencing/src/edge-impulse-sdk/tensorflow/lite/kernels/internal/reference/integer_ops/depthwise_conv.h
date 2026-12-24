@@ -21,6 +21,9 @@ limitations under the License.
 
 namespace tflite {
 namespace reference_integer_ops {
+#if defined(__GNUC__)
+__attribute__((optimize("O3")))
+#endif
 inline void DepthwiseConvPerChannel(
     const DepthwiseParams& params, const int32_t* output_multiplier,
     const int32_t* output_shift, const RuntimeShape& input_shape,
@@ -59,6 +62,99 @@ inline void DepthwiseConvPerChannel(
   const int output_width = output_shape.Dims(2);
   TFLITE_DCHECK_EQ(output_depth, input_depth * depth_multiplier);
   TFLITE_DCHECK_EQ(bias_shape.FlatSize(), output_depth);
+
+  // Fast path for MobileNetV2 3x3 depthwise conv (depth_multiplier=1, dilation=1).
+  if (depth_multiplier == 1 && filter_height == 3 && filter_width == 3 &&
+      dilation_height_factor == 1 && dilation_width_factor == 1) {
+    const int in_row_stride = input_width * input_depth;
+    const int in_batch_stride = input_height * in_row_stride;
+    const int8_t* f00 = filter_data + 0 * output_depth;
+    const int8_t* f01 = filter_data + 1 * output_depth;
+    const int8_t* f02 = filter_data + 2 * output_depth;
+    const int8_t* f10 = filter_data + 3 * output_depth;
+    const int8_t* f11 = filter_data + 4 * output_depth;
+    const int8_t* f12 = filter_data + 5 * output_depth;
+    const int8_t* f20 = filter_data + 6 * output_depth;
+    const int8_t* f21 = filter_data + 7 * output_depth;
+    const int8_t* f22 = filter_data + 8 * output_depth;
+    int8_t* out_ptr = output_data;
+
+    for (int batch = 0; batch < batches; ++batch) {
+      const int8_t* in_batch = input_data + batch * in_batch_stride;
+      for (int out_y = 0; out_y < output_height; ++out_y) {
+        const int in_y_origin = (out_y * stride_height) - pad_height;
+        const bool y_inside = (in_y_origin >= 0) && (in_y_origin + 2 < input_height);
+        for (int out_x = 0; out_x < output_width; ++out_x) {
+          const int in_x_origin = (out_x * stride_width) - pad_width;
+          if (y_inside && (in_x_origin >= 0) && (in_x_origin + 2 < input_width)) {
+            const int8_t* r0 = in_batch + in_y_origin * in_row_stride + in_x_origin * input_depth;
+            const int8_t* r1 = r0 + in_row_stride;
+            const int8_t* r2 = r1 + in_row_stride;
+            const int8_t* p00 = r0;
+            const int8_t* p01 = r0 + input_depth;
+            const int8_t* p02 = r0 + 2 * input_depth;
+            const int8_t* p10 = r1;
+            const int8_t* p11 = r1 + input_depth;
+            const int8_t* p12 = r1 + 2 * input_depth;
+            const int8_t* p20 = r2;
+            const int8_t* p21 = r2 + input_depth;
+            const int8_t* p22 = r2 + 2 * input_depth;
+            for (int c = 0; c < output_depth; ++c) {
+              int32_t acc = bias_data ? bias_data[c] : 0;
+              acc += static_cast<int32_t>(f00[c]) * (static_cast<int32_t>(p00[c]) + input_offset);
+              acc += static_cast<int32_t>(f01[c]) * (static_cast<int32_t>(p01[c]) + input_offset);
+              acc += static_cast<int32_t>(f02[c]) * (static_cast<int32_t>(p02[c]) + input_offset);
+              acc += static_cast<int32_t>(f10[c]) * (static_cast<int32_t>(p10[c]) + input_offset);
+              acc += static_cast<int32_t>(f11[c]) * (static_cast<int32_t>(p11[c]) + input_offset);
+              acc += static_cast<int32_t>(f12[c]) * (static_cast<int32_t>(p12[c]) + input_offset);
+              acc += static_cast<int32_t>(f20[c]) * (static_cast<int32_t>(p20[c]) + input_offset);
+              acc += static_cast<int32_t>(f21[c]) * (static_cast<int32_t>(p21[c]) + input_offset);
+              acc += static_cast<int32_t>(f22[c]) * (static_cast<int32_t>(p22[c]) + input_offset);
+              acc = MultiplyByQuantizedMultiplier(acc, output_multiplier[c], output_shift[c]);
+              acc += output_offset;
+              if (acc < output_activation_min) acc = output_activation_min;
+              else if (acc > output_activation_max) acc = output_activation_max;
+              out_ptr[c] = static_cast<int8_t>(acc);
+            }
+          } else {
+            // Border pixel with bounds checks
+            const int8_t* rows[3];
+            bool row_ok[3];
+            for (int fy = 0; fy < 3; ++fy) {
+              const int iy = in_y_origin + fy;
+              row_ok[fy] = static_cast<unsigned>(iy) < static_cast<unsigned>(input_height);
+              rows[fy] = row_ok[fy] ? (in_batch + iy * in_row_stride) : nullptr;
+            }
+            const bool col_ok[3] = {
+              static_cast<unsigned>(in_x_origin + 0) < static_cast<unsigned>(input_width),
+              static_cast<unsigned>(in_x_origin + 1) < static_cast<unsigned>(input_width),
+              static_cast<unsigned>(in_x_origin + 2) < static_cast<unsigned>(input_width),
+            };
+            for (int c = 0; c < output_depth; ++c) {
+              int32_t acc = bias_data ? bias_data[c] : 0;
+              for (int fy = 0; fy < 3; ++fy) {
+                if (!row_ok[fy]) continue;
+                const int8_t* f_row = filter_data + fy * 3 * output_depth + c;
+                const int8_t* i_row = rows[fy] + c;
+                for (int fx = 0; fx < 3; ++fx) {
+                  if (!col_ok[fx]) continue;
+                  acc += static_cast<int32_t>(f_row[fx * output_depth]) *
+                         (static_cast<int32_t>(i_row[(in_x_origin + fx) * input_depth]) + input_offset);
+                }
+              }
+              acc = MultiplyByQuantizedMultiplier(acc, output_multiplier[c], output_shift[c]);
+              acc += output_offset;
+              if (acc < output_activation_min) acc = output_activation_min;
+              else if (acc > output_activation_max) acc = output_activation_max;
+              out_ptr[c] = static_cast<int8_t>(acc);
+            }
+          }
+          out_ptr += output_depth;
+        }
+      }
+    }
+    return;
+  }
 
   for (int batch = 0; batch < batches; ++batch) {
     for (int out_y = 0; out_y < output_height; ++out_y) {

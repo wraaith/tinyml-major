@@ -49,12 +49,12 @@ def main():
     print(f"{CYAN}{BOLD}       TINYML KEYWORD SPOTTING (KWS) - LIVE CONSOLE TEST         {RESET}")
     print(f"{CYAN}{BOLD}================================================================={RESET}")
     print(f"{BOLD}Target Board:{RESET} Arduino Nano 33 BLE Sense on {YELLOW}{port}{RESET} @ {baud} baud")
-    print(f"{BOLD}Voice Model:{RESET}  trial33 (Full INT8, 2.0s window, 16 kHz mono)")
-    print(f"{BOLD}Recognized Commands:{RESET}")
-    print(f"  * {GREEN}\"light on\"{RESET}   -> Turns Light ON  (Appliance 1, Pin 2)")
-    print(f"  * {GREEN}\"light off\"{RESET}  -> Turns Light OFF (Appliance 1, Pin 2)")
-    print(f"  * {GREEN}\"fan on\"{RESET}    -> Turns Fan ON    (Appliance 2, Pin 3)")
-    print(f"  * {GREEN}\"fan off\"{RESET}   -> Turns Fan OFF   (Appliance 2, Pin 3)")
+    print(f"{BOLD}Voice Model:{RESET}  exp-33 (Full INT8, 1.0s window, 16 kHz mono, MFE, 2-word stitching)")
+    print(f"{BOLD}Recognized Stitched Commands:{RESET}")
+    print(f"  * {GREEN}\"light\" -> \"on\"{RESET}   -> Turns Light ON  (Appliance 1, Pin 2)")
+    print(f"  * {GREEN}\"light\" -> \"off\"{RESET}  -> Turns Light OFF (Appliance 1, Pin 2)")
+    print(f"  * {GREEN}\"fan\"   -> \"on\"{RESET}   -> Turns Fan ON    (Appliance 2, Pin 3)")
+    print(f"  * {GREEN}\"fan\"   -> \"off\"{RESET}  -> Turns Fan OFF   (Appliance 2, Pin 3)")
     print(f"\n{BOLD}Hotkeys (type in this window & press Enter):{RESET}")
     print(f"  {YELLOW}d{RESET} : Toggle raw inference score stream")
     print(f"  {YELLOW}+{RESET} : Make threshold stricter (+2%)")
@@ -91,11 +91,13 @@ def main():
                 if not clean_line:
                     continue
 
-                # Highlight voice detection events
-                if ">>> [VOICE RECOGNIZED]" in clean_line or ">>> [VOICE TOGGLE]" in clean_line:
+                # Highlight voice detection & stitching events
+                if ">>> [VOICE RECOGNIZED]" in clean_line or ">>> [COMMAND STITCHED]" in clean_line:
                     print(f"\n{GREEN}{BOLD}{'#'*65}{RESET}")
                     print(f"{GREEN}{BOLD}  {clean_line}{RESET}")
                     print(f"{GREEN}{BOLD}{'#'*65}{RESET}\n")
+                elif ">>> [Stitch]" in clean_line:
+                    print(f"{CYAN}{clean_line}{RESET}")
                 elif "COMMAND TRIGGERED" in clean_line or "[TinyML Heard]" in clean_line or "[INSTRUCTED COMMAND RECOGNIZED]" in clean_line:
                     print(f"{GREEN}{BOLD}{clean_line}{RESET}")
                 elif "[Listening...]" in clean_line:

@@ -145,6 +145,9 @@ public:
       case CMD_EMERGENCY_STOP:
         emergencyStop();
         return true;
+
+      case CMD_CLEAR_EMERGENCY:
+        return true;
         
       default:
         Serial.println("ApplianceController: Unknown command type");
@@ -216,9 +219,12 @@ public:
     }
     
     Appliance& app = appliances[applianceId - 1];
-    app.intensity = intensity;
+    // For non-PWM mechanical relays, clamp any positive level to 100% so reported
+    // state matches the actual binary HIGH/LOW output.
+    int effectiveIntensity = app.isPwmCapable ? intensity : (intensity > 0 ? 100 : 0);
+    app.intensity = effectiveIntensity;
     
-    if (intensity > 0) {
+    if (effectiveIntensity > 0) {
       if (!app.isOn) {
         app.onTime = millis();
       }
@@ -229,14 +235,15 @@ public:
         app.totalOnTime += (millis() - app.onTime);
       }
       app.isOn = false;
+      app.onTime = 0;
       setOutput(app);
     }
     
     Serial.print("ApplianceController: Appliance ");
     Serial.print(applianceId);
     Serial.print(" set to ");
-    Serial.print(intensity);
-    Serial.println("%");
+    Serial.print(effectiveIntensity);
+    Serial.println(app.isPwmCapable ? "%" : "% (binary relay)");
     
     return true;
   }
@@ -352,7 +359,8 @@ public:
     bleSerial->println("SCENE:<n>   - Activate scene n (1-4)");
     bleSerial->println("STATUS      - Show all appliance states");
     bleSerial->println("HELP        - Show this help message");
-    bleSerial->println("EMERGENCY   - Emergency stop (all off)");
+    bleSerial->println("EMERGENCY   - Emergency stop (all off & lock)");
+    bleSerial->println("RESET       - Clear emergency lock");
     bleSerial->println("==========================");
   }
   

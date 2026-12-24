@@ -1,14 +1,22 @@
 /*
- * Command Mapper Module
- * Maps voice classification labels to smart-home ParsedCommands.
+ * Command Mapper & Two-Word Command Stitcher Module
+ * Stitches sequential single-word detections from exp-33 into 4 distinct
+ * smart-home ParsedCommands while rejecting background noise / random / silence.
  *
- * Current Model (trial33) Labels:
- *   0: "fan off"    → Appliance 2 (Fan) OFF
- *   1: "fan on"     → Appliance 2 (Fan) ON
- *   2: "light off"  → Appliance 1 (Light) OFF
- *   3: "light on"   → Appliance 1 (Light) ON
- *   4: "noise"      → Ignored
- *   5: "unknown"    → Ignored
+ * Model (exp-33) Labels:
+ *   0: "background_noise" -> Differentiation / rejected
+ *   1: "fan"              -> Device word (Appliance 2: Fan, Pin 3)
+ *   2: "light"            -> Device word (Appliance 1: Light, Pin 2)
+ *   3: "off"              -> Action word (CMD_OFF)
+ *   4: "on"               -> Action word (CMD_ON)
+ *   5: "random"           -> Differentiation / rejected (strong hit cancels pending device)
+ *   6: "silence"          -> Differentiation / rejected
+ *
+ * Stitched Commands (4 distinct control commands):
+ *   "light" -> "on"   => CMD_ON  Appliance 1 (Light, 100%)
+ *   "light" -> "off"  => CMD_OFF Appliance 1 (Light, 0%)
+ *   "fan"   -> "on"   => CMD_ON  Appliance 2 (Fan,   100%)
+ *   "fan"   -> "off"  => CMD_OFF Appliance 2 (Fan,   0%)
  */
 
 #ifndef COMMAND_MAPPER_H
@@ -19,102 +27,213 @@
 #include "voice_model.h"
 
 // ============================================================================
-// VOICE-TO-COMMAND MAPPING
+// TWO-WORD COMMAND STITCHER STATE
+// ============================================================================
+
+enum StitchState {
+    STITCH_IDLE,
+    STITCH_WAIT_ACTION
+};
+
+// ============================================================================
+// COMMAND MAPPER & STITCHER
 // ============================================================================
 
 class CommandMapper {
 public:
-    // Convert a voice label index + confidence into a ParsedCommand.
+    // Label category helpers
+    static bool isDeviceLabel(int labelIndex) {
+        return (labelIndex == VM_LABEL_LIGHT || labelIndex == VM_LABEL_FAN);
+    }
+
+    static bool isActionLabel(int labelIndex) {
+        return (labelIndex == VM_LABEL_ON || labelIndex == VM_LABEL_OFF);
+    }
+
+    static bool isCommandWord(int labelIndex) {
+        return isDeviceLabel(labelIndex) || isActionLabel(labelIndex);
+    }
+
+    static bool isNonCommandLabel(int labelIndex) {
+        return (labelIndex == VM_LABEL_BACKGROUND_NOISE ||
+                labelIndex == VM_LABEL_RANDOM ||
+                labelIndex == VM_LABEL_SILENCE);
+    }
+
+    // Stitch a validated (deviceWord, actionWord) pair into one of the 4 distinct commands.
     // Returns true if a valid, actionable command was produced.
-    static bool mapLabelToCommand(int labelIndex, float confidence, ParsedCommand& outCmd, float threshold = VM_CONFIDENCE_THRESHOLD) {
+    static bool stitchPairToCommand(
+        int deviceLabel,
+        float deviceConf,
+        int actionLabel,
+        float actionConf,
+        ParsedCommand& outCmd,
+        float threshold = VM_CONFIDENCE_THRESHOLD
+    ) {
         outCmd = ParsedCommand();   // Reset
 
-        // Reject if below dynamic or default confidence threshold
-        if (confidence < threshold) {
+        if (deviceConf < threshold || actionConf < threshold) {
             return false;
         }
 
-        switch (labelIndex) {
-            case VM_LABEL_LIGHT_ON:
-                outCmd.type = CMD_ON;
-                outCmd.applianceId = 1;       // Appliance 1 = Light
-                outCmd.intensity = 100;
-                outCmd.valid = true;
-                snprintf(outCmd.rawCommand, sizeof(outCmd.rawCommand),
-                         "VOICE:light_on (%.0f%%)", confidence * 100);
-                break;
-
-            case VM_LABEL_LIGHT_OFF:
-                outCmd.type = CMD_OFF;
-                outCmd.applianceId = 1;       // Appliance 1 = Light
-                outCmd.intensity = 0;
-                outCmd.valid = true;
-                snprintf(outCmd.rawCommand, sizeof(outCmd.rawCommand),
-                         "VOICE:light_off (%.0f%%)", confidence * 100);
-                break;
-
-            case VM_LABEL_FAN_ON:
-                outCmd.type = CMD_ON;
-                outCmd.applianceId = 2;       // Appliance 2 = Fan
-                outCmd.intensity = 100;
-                outCmd.valid = true;
-                snprintf(outCmd.rawCommand, sizeof(outCmd.rawCommand),
-                         "VOICE:fan_on (%.0f%%)", confidence * 100);
-                break;
-
-            case VM_LABEL_FAN_OFF:
-                outCmd.type = CMD_OFF;
-                outCmd.applianceId = 2;       // Appliance 2 = Fan
-                outCmd.intensity = 0;
-                outCmd.valid = true;
-                snprintf(outCmd.rawCommand, sizeof(outCmd.rawCommand),
-                         "VOICE:fan_off (%.0f%%)", confidence * 100);
-                break;
-
-            case VM_LABEL_NOISE:
-            case VM_LABEL_UNKNOWN:
-                // Background noise or unclassified words are not actionable
-                return false;
-
-            default:
-                return false;
+        if (deviceLabel == VM_LABEL_LIGHT && actionLabel == VM_LABEL_ON) {
+            outCmd.type = CMD_ON;
+            outCmd.applianceId = 1;       // Appliance 1 = Light
+            outCmd.intensity = 100;
+            outCmd.valid = true;
+            snprintf(outCmd.rawCommand, sizeof(outCmd.rawCommand),
+                     "VOICE:light_on (%.0f%%/%.0f%%)", deviceConf * 100, actionConf * 100);
+            return true;
         }
 
-        return true;
+        if (deviceLabel == VM_LABEL_LIGHT && actionLabel == VM_LABEL_OFF) {
+            outCmd.type = CMD_OFF;
+            outCmd.applianceId = 1;       // Appliance 1 = Light
+            outCmd.intensity = 0;
+            outCmd.valid = true;
+            snprintf(outCmd.rawCommand, sizeof(outCmd.rawCommand),
+                     "VOICE:light_off (%.0f%%/%.0f%%)", deviceConf * 100, actionConf * 100);
+            return true;
+        }
+
+        if (deviceLabel == VM_LABEL_FAN && actionLabel == VM_LABEL_ON) {
+            outCmd.type = CMD_ON;
+            outCmd.applianceId = 2;       // Appliance 2 = Fan
+            outCmd.intensity = 100;
+            outCmd.valid = true;
+            snprintf(outCmd.rawCommand, sizeof(outCmd.rawCommand),
+                     "VOICE:fan_on (%.0f%%/%.0f%%)", deviceConf * 100, actionConf * 100);
+            return true;
+        }
+
+        if (deviceLabel == VM_LABEL_FAN && actionLabel == VM_LABEL_OFF) {
+            outCmd.type = CMD_OFF;
+            outCmd.applianceId = 2;       // Appliance 2 = Fan
+            outCmd.intensity = 0;
+            outCmd.valid = true;
+            snprintf(outCmd.rawCommand, sizeof(outCmd.rawCommand),
+                     "VOICE:fan_off (%.0f%%/%.0f%%)", deviceConf * 100, actionConf * 100);
+            return true;
+        }
+
+        return false;
+    }
+};
+
+// ============================================================================
+// STATEFUL TWO-WORD STITCHER (Device -> Action within VM_STITCH_TIMEOUT_MS)
+// ============================================================================
+
+class CommandStitcher {
+private:
+    StitchState   state;
+    int           pendingDeviceLabel;
+    float         pendingDeviceConf;
+    unsigned long pendingStartTime;
+
+public:
+    CommandStitcher()
+        : state(STITCH_IDLE)
+        , pendingDeviceLabel(-1)
+        , pendingDeviceConf(0.0f)
+        , pendingStartTime(0)
+    {
     }
 
-    // Convenience: find the winning label from a classification result array
-    static int getTopLabel(const float* scores, int count, float& outConfidence) {
-        int   bestIdx  = -1;
-        float bestConf = -1.0f;
+    void reset() {
+        state = STITCH_IDLE;
+        pendingDeviceLabel = -1;
+        pendingDeviceConf = 0.0f;
+        pendingStartTime = 0;
+    }
 
-        for (int i = 0; i < count; i++) {
-            if (scores[i] > bestConf) {
-                bestConf = scores[i];
-                bestIdx  = i;
+    StitchState getState() const { return state; }
+    bool isWaitingForAction() const { return state == STITCH_WAIT_ACTION; }
+    int getPendingDeviceLabel() const { return pendingDeviceLabel; }
+
+    // Expire pending device word if no "on"/"off" follows within VM_STITCH_TIMEOUT_MS
+    void checkTimeout(unsigned long now) {
+        if (state == STITCH_WAIT_ACTION && (now - pendingStartTime >= VM_STITCH_TIMEOUT_MS)) {
+            Serial.print(">>> [Stitch] Timeout waiting for \"on\"/\"off\" after \"");
+            if (pendingDeviceLabel >= 0 && pendingDeviceLabel < VM_LABEL_COUNT) {
+                Serial.print(VM_LABELS[pendingDeviceLabel]);
             }
+            Serial.println("\" — reset.");
+            reset();
         }
-
-        outConfidence = bestConf;
-        return bestIdx;
     }
 
-    // Print the label-to-appliance mapping for debugging
-    static void printMapping() {
-        Serial.println("=== Voice -> Command Mapping ===");
-        Serial.println("  \"light on\"   -> Appliance 1 ON");
-        Serial.println("  \"light off\"  -> Appliance 1 OFF");
-        Serial.println("  \"fan on\"     -> Appliance 2 ON");
-        Serial.println("  \"fan off\"    -> Appliance 2 OFF");
-        Serial.println("  \"noise\"      -> (ignored)");
-        Serial.println("  \"unknown\"    -> (ignored)");
-        Serial.print("  Confidence threshold: ");
-        Serial.print(VM_CONFIDENCE_THRESHOLD * 100);
-        Serial.println("%");
-        Serial.print("  Cooldown lockout:     ");
-        Serial.print(VM_INFERENCE_COOLDOWN_MS);
-        Serial.println(" ms");
-        Serial.println("================================");
+    // Cancel pending device word when strong unrelated speech ("random") is detected
+    void onRandomDetected(float randomConf) {
+        if (state == STITCH_WAIT_ACTION) {
+            Serial.print(">>> [Stitch] Cancelled pending \"");
+            if (pendingDeviceLabel >= 0 && pendingDeviceLabel < VM_LABEL_COUNT) {
+                Serial.print(VM_LABELS[pendingDeviceLabel]);
+            }
+            Serial.print("\" (heard \"random\" ");
+            Serial.print((int)(randomConf * 100));
+            Serial.println("%)");
+            reset();
+        }
+    }
+
+    // Feed a validated command word ("fan", "light", "on", "off") into the stitcher.
+    // Returns true and populates outCmd when a complete 2-word command is stitched.
+    bool feedWord(int labelIndex, float confidence, unsigned long now, float threshold, ParsedCommand& outCmd) {
+        // Expire stale pending device first
+        checkTimeout(now);
+
+        if (CommandMapper::isDeviceLabel(labelIndex)) {
+            bool replacing = (state == STITCH_WAIT_ACTION && pendingDeviceLabel != labelIndex);
+            state = STITCH_WAIT_ACTION;
+            pendingDeviceLabel = labelIndex;
+            pendingDeviceConf = confidence;
+            pendingStartTime = now;
+
+            Serial.print(">>> [Stitch] ");
+            Serial.print(replacing ? "Switched device -> \"" : "Device heard: \"");
+            Serial.print(VM_LABELS[labelIndex]);
+            Serial.print("\" (");
+            Serial.print((int)(confidence * 100));
+            Serial.print("%) — say \"on\" or \"off\" within ");
+            Serial.print(VM_STITCH_TIMEOUT_MS);
+            Serial.println(" ms");
+            return false;
+        }
+
+        if (CommandMapper::isActionLabel(labelIndex)) {
+            if (state == STITCH_WAIT_ACTION) {
+                int   devLabel = pendingDeviceLabel;
+                float devConf  = pendingDeviceConf;
+                reset();
+
+                bool ok = CommandMapper::stitchPairToCommand(
+                    devLabel, devConf, labelIndex, confidence, outCmd, threshold
+                );
+                if (ok) {
+                    Serial.print(">>> [Stitch] Paired \"");
+                    Serial.print(VM_LABELS[devLabel]);
+                    Serial.print("\" (");
+                    Serial.print((int)(devConf * 100));
+                    Serial.print("%) + \"");
+                    Serial.print(VM_LABELS[labelIndex]);
+                    Serial.print("\" (");
+                    Serial.print((int)(confidence * 100));
+                    Serial.println("%)");
+                }
+                return ok;
+            }
+
+            // Orphan action word with no pending device word
+            Serial.print(">>> [Stitch] Ignored \"");
+            Serial.print(VM_LABELS[labelIndex]);
+            Serial.print("\" (");
+            Serial.print((int)(confidence * 100));
+            Serial.println("%) — say \"light\" or \"fan\" first");
+            return false;
+        }
+
+        return false;
     }
 };
 

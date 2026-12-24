@@ -32,8 +32,8 @@ enum CommandType {
   CMD_STATUS,
   CMD_HELP,
   CMD_SCENE,
-  CMD_SCHEDULE,
-  CMD_EMERGENCY_STOP
+  CMD_EMERGENCY_STOP,
+  CMD_CLEAR_EMERGENCY
 };
 
 // ============================================================================
@@ -188,6 +188,11 @@ public:
              strncmp(cmdCopy, "STOP", 4) == 0 ||
              strncmp(cmdCopy, "PANIC", 5) == 0) {
       result.type = CMD_EMERGENCY_STOP;
+    }
+    else if (strncmp(cmdCopy, "CLEAR_EMERGENCY", 15) == 0 ||
+             strncmp(cmdCopy, "RESET", 5) == 0 ||
+             strncmp(cmdCopy, "CLEAR", 5) == 0) {
+      result.type = CMD_CLEAR_EMERGENCY;
     }
     
     // Validate basic structure

@@ -131,9 +131,6 @@ public:
     }
   }
 
-  // Kept for backward compatibility with any existing bleSerial.poll() calls
-  void poll() { update(); }
-
   // Number of bytes silently dropped due to a full TX buffer - check this
   // during debugging if output looks truncated.
   uint32_t getDroppedBytes() const { return droppedBytes; }

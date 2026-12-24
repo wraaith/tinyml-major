@@ -365,6 +365,22 @@ class _DashboardScreenState extends State<DashboardScreen> {
               ),
             ),
           ),
+          if (isEmergency) ...[
+            TextButton(
+              onPressed: () => ble.clearEmergency(),
+              style: TextButton.styleFrom(
+                foregroundColor: color,
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                minimumSize: Size.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              child: const Text(
+                'Reset',
+                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+              ),
+            ),
+            const SizedBox(width: 4),
+          ],
           IconButton(
             onPressed: () => ble.dismissSafetyAlert(),
             icon: Icon(Icons.close_rounded, size: 16, color: color),
@@ -416,8 +432,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
   Widget _buildOverviewCard(BleService ble) {
     final active = ble.activeCount;
     final ma = ble.estimatedCurrentMa;
-    final ratio = (ma / BleService.maxTotalCurrentMa).clamp(0.0, 1.0);
+    final maxMa = ble.effectiveMaxCurrentMa;
+    final ratio = (ma / maxMa).clamp(0.0, 1.0);
     final meterColor = AppTheme.loadColor(ratio);
+    final loadPrefix = ble.loadSource == 'SENSOR' ? 'Load' : 'Est. Load';
 
     return Container(
       padding: const EdgeInsets.all(14),
@@ -464,7 +482,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       ),
                     ),
                     Text(
-                      'Est. Load: $ma / ${BleService.maxTotalCurrentMa} mA',
+                      '$loadPrefix: $ma / $maxMa mA',
                       style: const TextStyle(
                         fontSize: 11.5,
                         color: AppTheme.textSecondary,

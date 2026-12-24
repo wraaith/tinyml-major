@@ -144,6 +144,23 @@ void main() {
       ble.processIncomingLine('Appliance 9: ON (100%)');
       expect(ble.appliances.every((a) => !a.isOn), isTrue);
     });
+
+    test('parses authoritative LOAD telemetry and ALERT_CLEAR responses', () {
+      final ble = BleService();
+      addTearDown(ble.dispose);
+
+      ble.processIncomingLine('LOAD:1840,5000,SENSOR');
+      expect(ble.estimatedCurrentMa, 1840);
+      expect(ble.effectiveMaxCurrentMa, 5000);
+      expect(ble.loadSource, 'SENSOR');
+
+      ble.processIncomingLine('EMERGENCY STOP ACTIVATED');
+      expect(ble.emergencyActive, isTrue);
+
+      ble.processIncomingLine('ALERT_CLEAR: Emergency lock cleared');
+      expect(ble.emergencyActive, isFalse);
+      expect(ble.safetyAlert, isNull);
+    });
   });
 
   test('Scene presets match expected 4 appliances', () {

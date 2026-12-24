@@ -46,14 +46,28 @@ void notifyBLEApplianceState(int applianceId) {
   bleSerial.println("%)");
 }
 
+void notifyBLELoadState() {
+  if (!BLE.connected()) return;
+  bleSerial.print("LOAD:");
+  bleSerial.print(safetyMgr.getTotalCurrentDraw());
+  bleSerial.print(",");
+  bleSerial.print(MAX_TOTAL_CURRENT_MA);
+  bleSerial.println(safetyMgr.isUsingPhysicalSensor() ? ",SENSOR" : ",EST");
+}
+
+bool suppressShutoffNotify = false;
+
 void onSafetyShutoff(int applianceId) {
   Serial.print("[SafetyManager] Forcing Appliance ");
   Serial.print(applianceId);
   Serial.println(" OFF");
   applianceCtrl.turnOff(applianceId);
-  notifyBLEApplianceState(applianceId);
-  bleSerial.print("ALERT: Safety shutoff on Appliance ");
-  bleSerial.println(applianceId);
+  if (!suppressShutoffNotify) {
+    notifyBLEApplianceState(applianceId);
+    notifyBLELoadState();
+    bleSerial.print("ALERT: Safety shutoff on Appliance ");
+    bleSerial.println(applianceId);
+  }
 }
 
 bool checkApplianceState(int applianceId) {
@@ -93,18 +107,42 @@ void setup() {
   setupBLE();
 
   // Initialize TinyML voice recognition
+#if TINYML_MODEL_ENABLED
   Serial.println("[TinyML] Initializing Voice Recognition pipeline...");
   if (!voiceRecognizer.begin()) {
     Serial.println("[TinyML] WARNING: Voice recognition failed to initialize!");
     Serial.println("  -> BLE control is still available");
   } else {
     voiceRecognizer.setDebug(false); // Live hearing feedback is automatic; press 'd' for raw stream
-    Serial.println("[TinyML] Voice Recognition: ACTIVE & LISTENING (Strict Gating)");
-    Serial.println("[TinyML] Model: trial33 (16 kHz, 2.0s window, INT8)");
-    Serial.println("[TinyML] Target Commands: \"fan on\", \"fan off\", \"light on\", \"light off\"");
-    Serial.println("[TinyML] Gating: Confidence >= 78%, Margin >= 20%, VAD Peak >= 1500, Lockout: 2.0s");
+    Serial.println("[TinyML] Voice Recognition: ACTIVE & LISTENING (Two-Word Stitching)");
+    Serial.print("[TinyML] Model: ");
+    Serial.print(VM_PROJECT_NAME);
+    Serial.print(" (");
+    Serial.print(VM_SAMPLE_RATE_HZ);
+    Serial.print(" Hz, ");
+    Serial.print(VM_SAMPLE_LENGTH_MS);
+    Serial.print(" ms window, ");
+    Serial.print(VM_DSP_TYPE);
+    Serial.println(", INT8)");
+    Serial.println("[TinyML] Stitched Commands: \"light on\", \"light off\", \"fan on\", \"fan off\"");
+    Serial.println("[TinyML] Differentiation Classes: background_noise, random, silence");
+    Serial.print("[TinyML] Gating: Word Conf >= ");
+    Serial.print((int)(VM_CONFIDENCE_THRESHOLD * 100));
+    Serial.print("%, Margin >= ");
+    Serial.print((int)(VM_MIN_SEPARATION_MARGIN * 100));
+    Serial.print("%, VAD Peak >= ");
+    Serial.print(VM_MIN_SPEECH_PEAK);
+    Serial.print(", Stitch Window: ");
+    Serial.print(VM_STITCH_TIMEOUT_MS);
+    Serial.print(" ms, Lockout: ");
+    Serial.print(VM_INFERENCE_COOLDOWN_MS);
+    Serial.println(" ms");
     Serial.println("[Help] '+' / '-' tune threshold, 't' params, 'd' stream scores, 'h' menu");
   }
+#else
+  Serial.println("[TinyML] Voice model disabled (no active model loaded).");
+  Serial.println("  -> BLE & USB Serial control are active");
+#endif
 
   Serial.println("========================================================\n");
 }
@@ -142,39 +180,26 @@ void loop() {
   if (voiceRecognizer.hasCommand()) {
     ParsedCommand voiceCmd = voiceRecognizer.getCommand();
 
-    // ---- Smart Toggle: repeat command flips the appliance ----
-    // If "fan on" is said but fan is already ON → turn it OFF (and vice versa).
-    // Makes voice control intuitive: same phrase toggles the device.
+    // Execute the 4 distinct stitched commands explicitly:
+    //   "light on"  -> CMD_ON  Appliance 1
+    //   "light off" -> CMD_OFF Appliance 1
+    //   "fan on"    -> CMD_ON  Appliance 2
+    //   "fan off"   -> CMD_OFF Appliance 2
     Appliance* targetApp = applianceCtrl.getAppliance(voiceCmd.applianceId);
+    Serial.print("\n>>> [VOICE RECOGNIZED] ");
+    Serial.print(voiceCmd.rawCommand);
     if (targetApp) {
-      bool isAlreadyOn = targetApp->isOn;
-      bool wantsOn     = (voiceCmd.type == CMD_ON);
-      bool wantsOff    = (voiceCmd.type == CMD_OFF);
-
-      if ((wantsOn && isAlreadyOn) || (wantsOff && !isAlreadyOn)) {
-        // Flip the command and update rawCommand so downstream logs match actual action
-        voiceCmd.type      = isAlreadyOn ? CMD_OFF : CMD_ON;
-        voiceCmd.intensity = isAlreadyOn ? 0 : 100;
-        char origRaw[40];
-        strncpy(origRaw, voiceCmd.rawCommand, sizeof(origRaw) - 1);
-        origRaw[sizeof(origRaw) - 1] = '\0';
-        snprintf(voiceCmd.rawCommand, sizeof(voiceCmd.rawCommand),
-                 "%s->%s", origRaw, isAlreadyOn ? "OFF" : "ON");
-        Serial.print("\n>>> [VOICE TOGGLE] ");
-        Serial.print(voiceCmd.rawCommand);
-        Serial.print(" -> Appliance ");
+      bool wantsOn  = (voiceCmd.type == CMD_ON);
+      bool wantsOff = (voiceCmd.type == CMD_OFF);
+      if ((wantsOn && targetApp->isOn) || (wantsOff && !targetApp->isOn)) {
+        Serial.print(" (Appliance ");
         Serial.print(voiceCmd.applianceId);
         Serial.print(" already ");
-        Serial.print(isAlreadyOn ? "ON" : "OFF");
-        Serial.println(isAlreadyOn ? ", toggling OFF" : ", toggling ON");
-      } else {
-        Serial.print("\n>>> [VOICE RECOGNIZED] ");
-        Serial.println(voiceCmd.rawCommand);
+        Serial.print(targetApp->isOn ? "ON" : "OFF");
+        Serial.print(")");
       }
-    } else {
-      Serial.print("\n>>> [VOICE RECOGNIZED] ");
-      Serial.println(voiceCmd.rawCommand);
     }
+    Serial.println();
 
     // Feed through the same safety-validated pipeline as BLE commands
     processCommand(voiceCmd);
@@ -270,7 +295,22 @@ void handleSerialCommands() {
           Serial.print(" | Intensity: "); Serial.print(a->intensity); Serial.println("%");
         }
       }
+      Serial.print("  Total Load: "); Serial.print(safetyMgr.getTotalCurrentDraw());
+      Serial.print(" / "); Serial.print(MAX_TOTAL_CURRENT_MA);
+      Serial.println(safetyMgr.isUsingPhysicalSensor() ? " mA (SENSOR)" : " mA (EST)");
+      Serial.print("  Emergency Lock: "); Serial.println(safetyMgr.isEmergencyActive() ? "ACTIVE" : "OK");
+      Serial.print("  BLE TX Dropped: "); Serial.print(bleSerial.getDroppedBytes()); Serial.println(" bytes");
+      Serial.print("  Voice Init: "); Serial.print(voiceRecognizer.isInitialized() ? "YES" : "NO");
+      Serial.print(" | Word Thresh: "); Serial.print((int)(voiceRecognizer.getThreshold() * 100)); Serial.println("%");
       Serial.println("--------------------------------\n");
+    } else if (c == 'c' || c == 'C') {
+      ParsedCommand cmd;
+      cmd.type = CMD_CLEAR_EMERGENCY; cmd.valid = true;
+      snprintf(cmd.rawCommand, sizeof(cmd.rawCommand), "SERIAL:reset_emergency");
+      processCommand(cmd);
+    } else if (c == 'r' || c == 'R') {
+      voiceRecognizer.resetStitcher();
+      Serial.println("[TinyML] Voice stitcher reset to IDLE.");
     } else if (c == '+') {
       voiceRecognizer.adjustThreshold(0.02f);
     } else if (c == '-') {
@@ -283,11 +323,13 @@ void handleSerialCommands() {
       Serial.println("  '+' - Increase voice threshold by +2% (stricter)");
       Serial.println("  '-' - Decrease voice threshold by -2% (more sensitive)");
       Serial.println("  't' - Print current TinyML gating parameters");
+      Serial.println("  'r' - Reset pending two-word voice stitcher");
       Serial.println("  '1' - Turn Appliance 1 (Light) ON");
       Serial.println("  '0' - Turn Appliance 1 (Light) OFF");
       Serial.println("  '2' - Turn Appliance 2 (Fan) ON");
       Serial.println("  'f' - Turn Appliance 2 (Fan) OFF");
-      Serial.println("  's' - Print all appliances status");
+      Serial.println("  'c' - Clear emergency safety lock");
+      Serial.println("  's' - Print all appliances, load & BLE status");
       Serial.println("  'h' - Show this menu");
       Serial.println("======================================================\n");
     }
@@ -306,9 +348,14 @@ void processCommand(ParsedCommand& cmd) {
     return;
   }
 
-  // Stage 2: Trigger safety manager emergency if needed
+  // Stage 2: Trigger or clear safety manager emergency state
   if (cmd.type == CMD_EMERGENCY_STOP) {
+    voiceRecognizer.resetStitcher();
+    suppressShutoffNotify = true;
     safetyMgr.triggerEmergency();
+    suppressShutoffNotify = false;
+  } else if (cmd.type == CMD_CLEAR_EMERGENCY) {
+    safetyMgr.clearEmergency();
   }
 
   // Stage 3: Execute command
@@ -317,13 +364,21 @@ void processCommand(ParsedCommand& cmd) {
   // Stage 4: Send response & feedback
   if (success) {
     bleSerial.println("OK");
+    if (cmd.type == CMD_CLEAR_EMERGENCY) {
+      bleSerial.println("ALERT_CLEAR: Emergency lock cleared");
+    }
     if (cmd.type == CMD_ON || cmd.type == CMD_OFF ||
         cmd.type == CMD_DIM || cmd.type == CMD_TOGGLE) {
       notifyBLEApplianceState(cmd.applianceId);
-    } else if (cmd.type == CMD_SCENE || cmd.type == CMD_EMERGENCY_STOP) {
-      for (int i = 1; i <= MAX_APPLIANCES; i++) {
-        notifyBLEApplianceState(i);
+      notifyBLELoadState();
+    } else if (cmd.type == CMD_SCENE || cmd.type == CMD_EMERGENCY_STOP ||
+               cmd.type == CMD_STATUS || cmd.type == CMD_CLEAR_EMERGENCY) {
+      if (cmd.type != CMD_STATUS) {
+        for (int i = 1; i <= MAX_APPLIANCES; i++) {
+          notifyBLEApplianceState(i);
+        }
       }
+      notifyBLELoadState();
     }
     Serial.print("  -> [SUCCESS] Actuated: ");
     Serial.println(cmd.rawCommand);

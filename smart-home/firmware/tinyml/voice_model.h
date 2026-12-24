@@ -3,13 +3,20 @@
  * Central header defining all model parameters for the TinyML voice model.
  *
  * Current Active Model:
- *   Project: trial33 (ID: 1153282)
- *   Source:  ei-trial33-arduino-1.0.1-impulse-#1
- *   Impulse: #1
+ *   Project: exp-33 (ID: 1199994)
+ *   Source:  ei-exp-33-arduino-1.0.1-impulse-#3
+ *   Impulse: #3
  *   Target:  Arduino Nano 33 BLE Sense (Rev2 compatible)
  *   Quantization: Full INT8
- *   DSP: MFCC (13 cepstrals, 60 filters, 512-pt FFT, 2.0s window)
- *   Labels (6): "fan off", "fan on", "light off", "light on", "noise", "unknown"
+ *   DSP: MFE (40 Mel filters, 256-pt FFT, 20ms frame / 10ms stride, 1.0s window)
+ *   Labels (7): "background_noise", "fan", "light", "off", "on", "random", "silence"
+ *
+ * Command Stitching (4 distinct control commands from 4 spoken words):
+ *   "light" + "on"  -> Appliance 1 (Light, Pin 2) ON
+ *   "light" + "off" -> Appliance 1 (Light, Pin 2) OFF
+ *   "fan"   + "on"  -> Appliance 2 (Fan,   Pin 3) ON
+ *   "fan"   + "off" -> Appliance 2 (Fan,   Pin 3) OFF
+ *   "background_noise", "random", "silence" -> Rejection / differentiation classes
  */
 
 #ifndef VOICE_MODEL_H
@@ -24,9 +31,9 @@
 // MODEL IDENTITY
 // ============================================================================
 
-#define VM_PROJECT_ID              1153282
-#define VM_PROJECT_NAME            "trial33"
-#define VM_IMPULSE_ID              1
+#define VM_PROJECT_ID              1199994
+#define VM_PROJECT_NAME            "exp-33"
+#define VM_IMPULSE_ID              3
 #define VM_DEPLOY_VERSION          1
 
 // ============================================================================
@@ -34,29 +41,29 @@
 // ============================================================================
 
 #define VM_SAMPLE_RATE_HZ          16000       // PDM sample rate (16 kHz standard)
-#define VM_SAMPLE_LENGTH_MS        2000        // 32000 samples @ 16 kHz = 2.0 s window
-#define VM_RAW_SAMPLE_COUNT        32000       // Total samples per inference window
+#define VM_SAMPLE_LENGTH_MS        1000        // 16000 samples @ 16 kHz = 1.0 s window
+#define VM_RAW_SAMPLE_COUNT        16000       // Total samples per inference window
 #define VM_RAW_SAMPLES_PER_FRAME   1           // Mono
 #define VM_INTERVAL_MS             0.0625f     // 1 / 16000
 
 // Continuous-inference slicing
-#define VM_SLICES_PER_WINDOW       4           // 4 slices -> 500 ms per slice
+#define VM_SLICES_PER_WINDOW       4           // 4 slices -> 250 ms per slice
 #define VM_SLICE_SIZE              (VM_RAW_SAMPLE_COUNT / VM_SLICES_PER_WINDOW)
 
 // ============================================================================
-// DSP (MFCC) PARAMETERS
+// DSP (MFE — Mel-Frequency Energy) PARAMETERS
 // ============================================================================
 
-#define VM_DSP_BLOCK_ID            6
-#define VM_NN_INPUT_FRAME_SIZE     1287        // MFCC output features fed to NN
-#define VM_NUM_CEPSTRAL            13
-#define VM_FRAME_LENGTH            0.025f      // 25 ms
-#define VM_FRAME_STRIDE            0.02f       // 20 ms
-#define VM_NUM_FILTERS             60
-#define VM_FFT_LENGTH              512
-#define VM_NUM_FRAMES              99          // Total MFCC time frames: floor((32000-400)/320) + 1 = 99
-#define VM_WIN_SIZE                151         // Internal EI DSP config window parameter (sample count)
-#define VM_PRE_COF                 0.98f       // Pre-emphasis coefficient
+#define VM_DSP_TYPE                "MFE"
+#define VM_DSP_BLOCK_ID            8
+#define VM_NN_INPUT_FRAME_SIZE     3960        // MFE output features fed to NN (99 x 40)
+#define VM_FRAME_LENGTH            0.02f       // 20 ms
+#define VM_FRAME_STRIDE            0.01f       // 10 ms
+#define VM_NUM_FILTERS             40          // Number of Mel filters
+#define VM_FFT_LENGTH              256         // 256-point FFT
+#define VM_NUM_FRAMES              99          // floor((16000 - 320) / 160) + 1 = 99
+#define VM_WIN_SIZE                101         // Internal EI DSP config window parameter
+#define VM_NOISE_FLOOR_DB          (-52)       // MFE noise floor clipping (dB)
 
 // ============================================================================
 // NEURAL NETWORK & QUANTIZATION
@@ -64,48 +71,59 @@
 
 #define VM_QUANTIZED               1           // INT8 quantization enabled
 #define VM_COMPILED                1           // EON Compiler used
-#define VM_TFLITE_ARENA_SIZE       7801        // Bytes needed for TFLite arena
+#define VM_TFLITE_ARENA_SIZE       162284      // From model_metadata.h (173472 w/ CMSIS-NN, 126432 w/o)
 #define VM_INPUT_DATATYPE_INT8     1
 #define VM_OUTPUT_DATATYPE_INT8    1
 
-// INT8 dequantization parameters (from model_variables.h)
+// INT8 input/output quantization parameters (from model_variables.h & compiled model)
+#define VM_INPUT_ZERO_POINT        (-128)
+#define VM_INPUT_SCALE             0.0038449755f
 #define VM_OUTPUT_ZERO_POINT       (-128)
 #define VM_OUTPUT_SCALE            0.00390625f // 1/256
 
 // ============================================================================
-// CLASSIFICATION LABELS (Matches ei_classifier_inferencing_categories)
+// CLASSIFICATION LABELS (Exact match to ei_classifier_inferencing_categories)
 // ============================================================================
 
-#define VM_LABEL_COUNT             6
-#define VM_NN_OUTPUT_COUNT         6
+#define VM_LABEL_COUNT             7
+#define VM_NN_OUTPUT_COUNT         7
 
-// Label indices (0-indexed matching model output order)
-#define VM_LABEL_FAN_OFF           0
-#define VM_LABEL_FAN_ON            1
-#define VM_LABEL_LIGHT_OFF         2
-#define VM_LABEL_LIGHT_ON          3
-#define VM_LABEL_NOISE             4
-#define VM_LABEL_UNKNOWN           5
+// Label indices (0-indexed matching exp-33 model output order)
+#define VM_LABEL_BACKGROUND_NOISE  0
+#define VM_LABEL_FAN               1
+#define VM_LABEL_LIGHT             2
+#define VM_LABEL_OFF               3
+#define VM_LABEL_ON                4
+#define VM_LABEL_RANDOM            5
+#define VM_LABEL_SILENCE           6
 
 static const char* VM_LABELS[VM_LABEL_COUNT] = {
-    "fan off",
-    "fan on",
-    "light off",
-    "light on",
-    "noise",
-    "unknown"
+    "background_noise",
+    "fan",
+    "light",
+    "off",
+    "on",
+    "random",
+    "silence"
 };
 
 // ============================================================================
-// INFERENCE THRESHOLDS & TUNING (Tuned for Strict Instructed Commands Only)
+// WORD DETECTION & TWO-WORD COMMAND STITCHING THRESHOLDS
 // ============================================================================
 
-#define VM_CONFIDENCE_THRESHOLD    0.78f       // Strict gate: requires 78%+ certainty to actuate
-#define VM_MIN_SEPARATION_MARGIN   0.20f       // Strict 20% margin over competing command (e.g. on vs off)
-#define VM_MAX_NON_CMD_SUM         0.22f       // Noise + Unknown combined mass must be <= 22%
-#define VM_MIN_SPEECH_PEAK         1500        // VAD energy gate: peak sample >= 1500 (ignores background silence)
-#define VM_CONSECUTIVE_HITS        1           // Instant single-slice triggering
-#define VM_INFERENCE_COOLDOWN_MS   2000        // Lockout matching full 2.0s window to prevent re-triggering (ms)
-#define VM_PDM_GAIN                80          // PDM mic gain: 80 = 0x50 (+20 dB hardware gain). Calibrate to training.
+#define VM_CONFIDENCE_THRESHOLD    0.70f       // Per-word confidence gate (tunable 45%-95% via +/-)
+#define VM_MIN_SEPARATION_MARGIN   0.18f       // Winner must outscore runner-up command word by 18%
+#define VM_MAX_NON_CMD_SUM         0.35f       // background_noise + random + silence <= 35%
+#define VM_RANDOM_CANCEL_THRESHOLD 0.75f       // Strong "random" speech cancels a pending device word
+#define VM_MIN_SPEECH_PEAK         1500        // Rolling VAD energy gate (peak int16 amplitude)
+
+// Timing / Debounce / Stitching Window
+#define VM_SAME_WORD_COOLDOWN_MS   900         // Suppress duplicate firing of the same word across slices
+#define VM_WORD_SWITCH_COOLDOWN_MS 200         // Minimum gap before latching a different word (e.g. light -> on)
+#define VM_STITCH_TIMEOUT_MS       2500        // Max pause allowed between device word and action word
+#define VM_INFERENCE_COOLDOWN_MS   1200        // Post-command lockout after emitting a stitched command
+
+// Microphone hardware gain
+#define VM_PDM_GAIN                80          // PDM mic gain: 80 = 0x50 (+20 dB hardware gain)
 
 #endif // VOICE_MODEL_H

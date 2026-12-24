@@ -35,6 +35,9 @@ class BleService extends ChangeNotifier {
   String? _safetyAlert;
   bool _emergencyActive = false;
   DateTime? _lastSyncTime;
+  int? _reportedCurrentMa;
+  int _reportedMaxCurrentMa = 5000;
+  String _loadSource = 'EST';
 
   bool get isConnected => _connected;
   bool get isScanning => _scanning;
@@ -46,10 +49,13 @@ class BleService extends ChangeNotifier {
   String? get safetyAlert => _safetyAlert;
   bool get emergencyActive => _emergencyActive;
   DateTime? get lastSyncTime => _lastSyncTime;
+  String get loadSource => _loadSource;
 
   // ── Appliance state & telemetry (matches firmware safety_manager.h) ─────
   static const List<int> _currentDrawMa = [500, 800, 1500, 1000];
   static const int maxTotalCurrentMa = 5000;
+
+  int get effectiveMaxCurrentMa => _reportedMaxCurrentMa;
 
   final List<Appliance> appliances = [
     Appliance(id: 1, name: 'Light',  icon: 'light'),
@@ -63,6 +69,9 @@ class BleService extends ChangeNotifier {
   int get activeCount => appliances.where((a) => a.isOn).length;
 
   int get estimatedCurrentMa {
+    if (_reportedCurrentMa != null && !_demoMode) {
+      return _reportedCurrentMa!;
+    }
     int total = 0;
     for (int i = 0; i < appliances.length; i++) {
       if (appliances[i].isOn) {
@@ -95,10 +104,29 @@ class BleService extends ChangeNotifier {
   }
 
   /// Dismiss the safety alert banner from the dashboard.
+  /// If connected to real hardware during an active emergency lock, sends RESET
+  /// so firmware and app state stay synchronized.
   void dismissSafetyAlert() {
+    final wasEmergency = _emergencyActive;
     _safetyAlert = null;
     _emergencyActive = false;
     notifyListeners();
+    if (wasEmergency && _connected && !_demoMode) {
+      unawaited(sendCommand('RESET').catchError((_) {}));
+    }
+  }
+
+  /// Clear emergency safety lock on the firmware (and locally in demo mode).
+  Future<void> clearEmergency() async {
+    try {
+      await sendCommand('RESET');
+      _safetyAlert = null;
+      _emergencyActive = false;
+      notifyListeners();
+    } catch (_) {
+      _lastError = 'Failed to clear emergency lock';
+      notifyListeners();
+    }
   }
 
   /// Enter interactive offline demo mode for UI preview without hardware.
@@ -389,6 +417,9 @@ class BleService extends ChangeNotifier {
     _emergencyActive = false;
     _safetyAlert = null;
     _lastSyncTime = null;
+    _reportedCurrentMa = null;
+    _reportedMaxCurrentMa = maxTotalCurrentMa;
+    _loadSource = 'EST';
     _device = null;
     _rxChar = null;
     _txChar = null;
@@ -417,7 +448,11 @@ class BleService extends ChangeNotifier {
         _addLog('← Appliance ${app.id}: $stateStr (${app.intensity}%)', LogType.received);
       }
     } else if (upper == 'HELP') {
-      _addLog('← ON:<n>, OFF:<n>, DIM:<n>,<p>, TOGGLE:<n>, SCENE:<n>, STATUS, EMERGENCY', LogType.received);
+      _addLog('← ON:<n>, OFF:<n>, DIM:<n>,<p>, TOGGLE:<n>, SCENE:<n>, STATUS, EMERGENCY, RESET', LogType.received);
+    } else if (upper == 'RESET' || upper == 'CLEAR_EMERGENCY' || upper == 'CLEAR') {
+      _emergencyActive = false;
+      _safetyAlert = null;
+      _addLog('← ALERT_CLEAR: Emergency lock cleared', LogType.received);
     } else if (upper == 'EMERGENCY' || upper == 'STOP' || upper == 'PANIC') {
       _emergencyActive = true;
       _safetyAlert = 'Demo Emergency Stop triggered — all appliances OFF';
@@ -576,7 +611,27 @@ class BleService extends ChangeNotifier {
       return;
     }
 
-    // 2. Proactive safety alerts & emergency notifications
+    // 2. Authoritative load telemetry: "LOAD:1300,5000,EST" or "LOAD:1240,5000,SENSOR"
+    final loadMatch =
+        RegExp(r'^LOAD:(\d+),(\d+),([A-Z]+)$', caseSensitive: false)
+            .firstMatch(line);
+    if (loadMatch != null) {
+      _reportedCurrentMa = int.parse(loadMatch.group(1)!);
+      _reportedMaxCurrentMa = int.parse(loadMatch.group(2)!);
+      _loadSource = loadMatch.group(3)!.toUpperCase();
+      _lastSyncTime = DateTime.now();
+      return;
+    }
+
+    // 3. Emergency cleared confirmation from firmware
+    if (line.startsWith('ALERT_CLEAR:')) {
+      _safetyAlert = null;
+      _emergencyActive = false;
+      _addLog('✓ $line', LogType.system);
+      return;
+    }
+
+    // 4. Proactive safety alerts & emergency notifications
     if (line.startsWith('ALERT:') ||
         line.toUpperCase().contains('EMERGENCY STOP') ||
         line.startsWith('EMERGENCY') ||

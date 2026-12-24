@@ -39,7 +39,6 @@ const int CURRENT_DRAW_MA[4] = {500, 800, 1500, 1000}; // App 1-4
 
 enum SafetyState {
   SAFETY_OK,
-  SAFETY_WARNING,
   SAFETY_CRITICAL,
   SAFETY_EMERGENCY
 };
@@ -81,7 +80,7 @@ private:
 
   ApplianceSafety applianceSafety[4];
 
-  // Simulated current monitoring (replace with actual sensor if available)
+  // Modeled per-appliance rated current draw (used when USE_PHYSICAL_CURRENT_SENSOR == 0)
   int getCurrentDraw(int applianceId) {
     if (applianceId >= 1 && applianceId <= 4) {
       return CURRENT_DRAW_MA[applianceId - 1];
@@ -89,21 +88,38 @@ private:
     return 0;
   }
 
-  // Physical current sensor read hook (ACS712 / INA219)
+  // Physical AC RMS current sensor read (ACS712-05B, 185 mV/A centered at 1.65V)
+  // Samples over one full 50 Hz mains cycle (20 ms) when enabled.
   int readPhysicalSensorCurrentMA() {
 #if USE_PHYSICAL_CURRENT_SENSOR
-    // Example for ACS712-05B (185 mV/A sensitivity, 1.65V zero-point at 3.3V reference)
-    int raw = analogRead(PIN_CURRENT_SENSOR_ANALOG);
-    float voltage = (raw / 1023.0f) * 3300.0f;
-    float currentA = abs(voltage - 1650.0f) / 185.0f;
+    const unsigned long sampleWindowUs = 20000UL;
+    const float vRefMv = 3300.0f;
+    const float zeroOffsetMv = 1650.0f;
+    const float sensitivityMvPerA = 185.0f;
+
+    unsigned long startUs = micros();
+    double sumSq = 0.0;
+    uint32_t sampleCount = 0;
+
+    while ((unsigned long)(micros() - startUs) < sampleWindowUs) {
+      int raw = analogRead(PIN_CURRENT_SENSOR_ANALOG);
+      float mv = (raw / 1023.0f) * vRefMv - zeroOffsetMv;
+      sumSq += (double)(mv * mv);
+      sampleCount++;
+    }
+
+    if (sampleCount == 0) return 0;
+    float rmsMv = sqrt(sumSq / (double)sampleCount);
+    float currentA = rmsMv / sensitivityMvPerA;
     return (int)(currentA * 1000.0f);
 #else
-    return -1; // Simulated load mode
+    return -1; // Modeled-load mode
 #endif
   }
 
-  // Returns total active circuit current: reads physical sensor if enabled,
-  // otherwise sums the projected current draw of all appliances reported as ON.
+public:
+  // Returns total active circuit current in mA: reads physical sensor if enabled,
+  // otherwise sums the rated draw of all appliances reported as ON.
   int getTotalCurrentDraw() {
 #if USE_PHYSICAL_CURRENT_SENSOR
     int measured = readPhysicalSensorCurrentMA();
@@ -121,7 +137,10 @@ private:
     return total;
   }
 
-public:
+  bool isUsingPhysicalSensor() const {
+    return USE_PHYSICAL_CURRENT_SENSOR != 0;
+  }
+
   SafetyManager() : currentState(SAFETY_OK), emergencyActive(false) {
     lastCheckTime = 0;
   }
@@ -157,7 +176,7 @@ public:
 
   // Validate command before execution
   bool validateCommand(ParsedCommand& cmd) {
-    if (cmd.type == CMD_EMERGENCY_STOP) {
+    if (cmd.type == CMD_EMERGENCY_STOP || cmd.type == CMD_CLEAR_EMERGENCY) {
       return true;
     }
 
@@ -166,7 +185,7 @@ public:
       return false;
     }
 
-    // Only check per-appliance cooldowns and overheat for direct appliance commands.
+    // Only check per-appliance cooldowns for direct appliance commands.
     // For scenes, cmd.applianceId stores the scene ID (1-4), which would incorrectly collide.
     if (cmd.type != CMD_SCENE && cmd.type != CMD_STATUS && cmd.type != CMD_HELP) {
       if (cmd.applianceId >= 1 && cmd.applianceId <= 4) {
@@ -175,13 +194,6 @@ public:
           Serial.print("SafetyManager: Appliance ");
           Serial.print(cmd.applianceId);
           Serial.println(" in cooldown");
-          return false;
-        }
-
-        if (checkOverheat(cmd.applianceId)) {
-          Serial.print("SafetyManager: Appliance ");
-          Serial.print(cmd.applianceId);
-          Serial.println(" overheated");
           return false;
         }
       }
@@ -252,11 +264,6 @@ public:
     return true;
   }
 
-  bool checkOverheat(int applianceId) {
-    // In production: read temperature sensor (DS18B20, thermistor, etc.)
-    return false;
-  }
-
   // Preventive check - blocks turning ON a NEW appliance if it would
   // exceed total load. Does not need to force anything off, since it
   // runs before the appliance is ever activated.
@@ -313,8 +320,7 @@ public:
   }
 
 private:
-  // FIX: runtime is now tracked here directly via stateCallback, instead of
-  // relying on recordActivation()/updateRuntime(), which nothing called.
+  // Runtime and total load are tracked directly here via stateCallback.
   void performSafetyChecks() {
     unsigned long now = millis();
 
@@ -401,31 +407,6 @@ private:
           Serial.println(" cooldown complete");
         }
       }
-    }
-  }
-
-  // NOTE: kept for backward compatibility / manual instrumentation. No
-  // longer required for correct operation now that performSafetyChecks()
-  // polls appliance state directly via the stateCallback.
-  void recordActivation(int applianceId, bool isOn) {
-    if (applianceId < 1 || applianceId > 4) return;
-
-    ApplianceSafety& safety = applianceSafety[applianceId - 1];
-
-    if (isOn) {
-      safety.lastActivation = millis();
-      safety.continuousRunTime = 0;
-    } else {
-      safety.continuousRunTime = 0;
-    }
-  }
-
-  void updateRuntime(int applianceId, bool isOn) {
-    if (applianceId < 1 || applianceId > 4) return;
-
-    if (isOn) {
-      applianceSafety[applianceId - 1].continuousRunTime =
-        millis() - applianceSafety[applianceId - 1].lastActivation;
     }
   }
 

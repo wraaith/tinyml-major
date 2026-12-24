@@ -130,25 +130,6 @@ public:
         return true;
     }
 
-    // Block until a full audio slice is ready.
-    // Returns false if an overrun was detected.
-    bool waitForSlice() {
-        bool ret = true;
-
-        if (inference.buf_ready == 1) {
-            // Overrun — previous buffer was not consumed in time
-            Serial.println("AudioCapture: WARNING buffer overrun");
-            ret = false;
-        }
-
-        while (inference.buf_ready == 0) {
-            delay(1);
-        }
-
-        inference.buf_ready = 0;
-        return ret;
-    }
-
     // Check if a slice is available (non-blocking)
     bool isSliceReady() const {
         return inference.buf_ready == 1;
@@ -158,20 +139,6 @@ public:
     void beginSliceRead() {
         activeReadBuf = readyBufIdx;
         inference.buf_ready = 0;
-    }
-
-    void endSliceRead() {
-        // Slice buffer remains pinned at activeReadBuf until next beginSliceRead()
-    }
-
-    // Consume the ready flag (backward-compatible wrapper around beginSliceRead)
-    void consumeSlice() {
-        beginSliceRead();
-    }
-
-    // Get pointer to the pinned completed buffer
-    int16_t* getReadyBuffer() {
-        return inference.buffers[activeReadBuf];
     }
 
     // Fast peak audio amplitude measurement (subsampled across slice for VAD energy gate)

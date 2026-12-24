@@ -314,7 +314,9 @@ void handleSerialCommands() {
       Serial.print("  Emergency Lock: "); Serial.println(safetyMgr.isEmergencyActive() ? "ACTIVE" : "OK");
       Serial.print("  BLE TX Dropped: "); Serial.print(bleSerial.getDroppedBytes()); Serial.println(" bytes");
       Serial.print("  Voice Init: "); Serial.print(voiceRecognizer.isInitialized() ? "YES" : "NO");
-      Serial.print(" | Word Thresh: "); Serial.print((int)(voiceRecognizer.getThreshold() * 100)); Serial.println("%");
+      Serial.print(" | Word Thresh: "); Serial.print((int)(voiceRecognizer.getThreshold() * 100));
+      Serial.print("% | Gain: "); Serial.print(voiceRecognizer.getGain());
+      Serial.print(" | NoiseFloor: "); Serial.println(voiceRecognizer.getNoiseFloor());
       VoiceRecognizer::printHeap("status");
       Serial.println("--------------------------------\n");
     } else if (c == 'c' || c == 'C') {
@@ -329,6 +331,10 @@ void handleSerialCommands() {
       voiceRecognizer.adjustThreshold(0.02f);
     } else if (c == '-') {
       voiceRecognizer.adjustThreshold(-0.02f);
+    } else if (c == 'G') {
+      voiceRecognizer.adjustGain(4);
+    } else if (c == 'g') {
+      voiceRecognizer.adjustGain(-4);
     } else if (c == 't' || c == 'T') {
       voiceRecognizer.printThresholds();
     } else if (c == 'h' || c == 'H' || c == '?') {
@@ -336,6 +342,8 @@ void handleSerialCommands() {
       Serial.println("  'd' - Toggle live model inference score streaming");
       Serial.println("  '+' - Increase voice threshold by +2% (stricter)");
       Serial.println("  '-' - Decrease voice threshold by -2% (more sensitive)");
+      Serial.println("  'G' - Increase PDM mic gain by +4 (+2 dB)");
+      Serial.println("  'g' - Decrease PDM mic gain by -4 (-2 dB)");
       Serial.println("  't' - Print current TinyML gating parameters");
       Serial.println("  'r' - Reset pending two-word voice stitcher");
       Serial.println("  '1' - Turn Appliance 1 (Light) ON");

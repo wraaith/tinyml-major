@@ -145,24 +145,46 @@ public:
         return inference.buf_ready == 1;
     }
 
-    // Snapshot completed buffer before clearing buf_ready (prevents ISR pointer flip mid-read)
+    // Snapshot completed buffer before clearing buf_ready (atomic against PDM ISR flip)
     void beginSliceRead() {
+        noInterrupts();
         activeReadBuf = readyBufIdx;
         inference.buf_ready = 0;
+        interrupts();
     }
 
-    // Fast peak audio amplitude measurement (subsampled across slice for VAD energy gate)
-    int16_t getSlicePeak() {
+    // Fast AC RMS + peak measurement (removes DC mean and ignores 1-sample clicks in VAD)
+    void getSliceStats(int16_t& outPeak, int16_t& outRms) {
         int16_t *buf = inference.buffers[activeReadBuf];
-        if (!buf) return 0;
-        int16_t maxVal = 0;
-        for (uint32_t i = 0; i < inference.n_samples; i += 8) {
-            int32_t v = buf[i];
-            int32_t absVal = v < 0 ? -v : v;
-            if (absVal > 32767) absVal = 32767;
-            if (absVal > maxVal) maxVal = (int16_t)absVal;
+        if (!buf || inference.n_samples == 0) {
+            outPeak = 0;
+            outRms = 0;
+            return;
         }
-        return maxVal;
+        int32_t sum = 0;
+        uint32_t count = 0;
+        for (uint32_t i = 0; i < inference.n_samples; i += 4) {
+            sum += buf[i];
+            count++;
+        }
+        int32_t mean = count ? (sum / static_cast<int32_t>(count)) : 0;
+        int32_t maxVal = 0;
+        uint64_t sumSq = 0;
+        for (uint32_t i = 0; i < inference.n_samples; i += 4) {
+            int32_t v = static_cast<int32_t>(buf[i]) - mean;
+            int32_t absVal = v < 0 ? -v : v;
+            if (absVal > maxVal) maxVal = absVal;
+            sumSq += static_cast<uint64_t>(static_cast<int64_t>(v) * v);
+        }
+        if (maxVal > 32767) maxVal = 32767;
+        outPeak = static_cast<int16_t>(maxVal);
+        outRms = count ? static_cast<int16_t>(sqrtf(static_cast<float>(sumSq) / static_cast<float>(count))) : 0;
+    }
+
+    int16_t getSlicePeak() {
+        int16_t peak = 0, rms = 0;
+        getSliceStats(peak, rms);
+        return peak;
     }
 
     // Edge Impulse signal callback — streaming int16 → float conversion.

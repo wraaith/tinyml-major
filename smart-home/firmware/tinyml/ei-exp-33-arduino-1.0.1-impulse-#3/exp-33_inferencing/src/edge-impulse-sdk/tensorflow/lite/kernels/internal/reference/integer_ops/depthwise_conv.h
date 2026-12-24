@@ -84,8 +84,56 @@ inline void DepthwiseConvPerChannel(
       for (int out_y = 0; out_y < output_height; ++out_y) {
         const int in_y_origin = (out_y * stride_height) - pad_height;
         const bool y_inside = (in_y_origin >= 0) && (in_y_origin + 2 < input_height);
-        for (int out_x = 0; out_x < output_width; ++out_x) {
+        const int in_x_step = stride_width * input_depth;
+        for (int out_x = 0; out_x < output_width; ) {
           const int in_x_origin = (out_x * stride_width) - pad_width;
+          // 2-pixel interior fast path: load all 9 Flash filter weights once per 2 pixels!
+          if (y_inside && (out_x + 1 < output_width) &&
+              (in_x_origin >= 0) && (in_x_origin + stride_width + 2 < input_width)) {
+            const int8_t* a_r0 = in_batch + in_y_origin * in_row_stride + in_x_origin * input_depth;
+            const int8_t* a_r1 = a_r0 + in_row_stride;
+            const int8_t* a_r2 = a_r1 + in_row_stride;
+            const int8_t* b_r0 = a_r0 + in_x_step;
+            const int8_t* b_r1 = a_r1 + in_x_step;
+            const int8_t* b_r2 = a_r2 + in_x_step;
+            int8_t* out_p0 = out_ptr;
+            int8_t* out_p1 = out_ptr + output_depth;
+            for (int c = 0; c < output_depth; ++c) {
+              const int32_t bias = bias_data ? bias_data[c] : 0;
+              const int32_t w00 = f00[c], w01 = f01[c], w02 = f02[c];
+              const int32_t w10 = f10[c], w11 = f11[c], w12 = f12[c];
+              const int32_t w20 = f20[c], w21 = f21[c], w22 = f22[c];
+              int32_t acc0 = bias;
+              acc0 += w00 * (static_cast<int32_t>(a_r0[c]) + input_offset);
+              acc0 += w01 * (static_cast<int32_t>(a_r0[c + input_depth]) + input_offset);
+              acc0 += w02 * (static_cast<int32_t>(a_r0[c + 2 * input_depth]) + input_offset);
+              acc0 += w10 * (static_cast<int32_t>(a_r1[c]) + input_offset);
+              acc0 += w11 * (static_cast<int32_t>(a_r1[c + input_depth]) + input_offset);
+              acc0 += w12 * (static_cast<int32_t>(a_r1[c + 2 * input_depth]) + input_offset);
+              acc0 += w20 * (static_cast<int32_t>(a_r2[c]) + input_offset);
+              acc0 += w21 * (static_cast<int32_t>(a_r2[c + input_depth]) + input_offset);
+              acc0 += w22 * (static_cast<int32_t>(a_r2[c + 2 * input_depth]) + input_offset);
+              int32_t acc1 = bias;
+              acc1 += w00 * (static_cast<int32_t>(b_r0[c]) + input_offset);
+              acc1 += w01 * (static_cast<int32_t>(b_r0[c + input_depth]) + input_offset);
+              acc1 += w02 * (static_cast<int32_t>(b_r0[c + 2 * input_depth]) + input_offset);
+              acc1 += w10 * (static_cast<int32_t>(b_r1[c]) + input_offset);
+              acc1 += w11 * (static_cast<int32_t>(b_r1[c + input_depth]) + input_offset);
+              acc1 += w12 * (static_cast<int32_t>(b_r1[c + 2 * input_depth]) + input_offset);
+              acc1 += w20 * (static_cast<int32_t>(b_r2[c]) + input_offset);
+              acc1 += w21 * (static_cast<int32_t>(b_r2[c + input_depth]) + input_offset);
+              acc1 += w22 * (static_cast<int32_t>(b_r2[c + 2 * input_depth]) + input_offset);
+              const int32_t mul = output_multiplier[c];
+              const int32_t sh = output_shift[c];
+              int32_t v0 = MultiplyByQuantizedMultiplier(acc0, mul, sh) + output_offset;
+              out_p0[c] = static_cast<int8_t>(v0 < output_activation_min ? output_activation_min : (v0 > output_activation_max ? output_activation_max : v0));
+              int32_t v1 = MultiplyByQuantizedMultiplier(acc1, mul, sh) + output_offset;
+              out_p1[c] = static_cast<int8_t>(v1 < output_activation_min ? output_activation_min : (v1 > output_activation_max ? output_activation_max : v1));
+            }
+            out_ptr += 2 * output_depth;
+            out_x += 2;
+            continue;
+          }
           if (y_inside && (in_x_origin >= 0) && (in_x_origin + 2 < input_width)) {
             const int8_t* r0 = in_batch + in_y_origin * in_row_stride + in_x_origin * input_depth;
             const int8_t* r1 = r0 + in_row_stride;
@@ -150,6 +198,7 @@ inline void DepthwiseConvPerChannel(
             }
           }
           out_ptr += output_depth;
+          ++out_x;
         }
       }
     }

@@ -112,18 +112,18 @@ static const char* VM_LABELS[VM_LABEL_COUNT] = {
 // ============================================================================
 
 #define VM_CONFIDENCE_THRESHOLD    0.60f       // Per-word confidence gate (tunable 45%-95% via +/-)
-#define VM_MIN_SEPARATION_MARGIN   0.18f       // Winner must outscore runner-up command word by 18%
-#define VM_MAX_NON_CMD_SUM         0.35f       // background_noise + random + silence <= 35%
+#define VM_MIN_SEPARATION_MARGIN   0.15f       // Winner must outscore runner-up command word by 15%
+#define VM_MAX_NON_CMD_SUM         0.45f       // background_noise + random + silence <= 45%
 #define VM_RANDOM_CANCEL_THRESHOLD 0.75f       // Strong "random" speech cancels a pending device word
-#define VM_MIN_SPEECH_PEAK         1500        // Rolling VAD energy gate (peak int16 amplitude)
+#define VM_MIN_SPEECH_PEAK         2000        // Minimum rolling VAD energy floor (adaptive floor raises above room noise)
 
 // Timing / Debounce / Stitching Window
 #define VM_SAME_WORD_COOLDOWN_MS   900         // Suppress duplicate firing of the same word across slices
 #define VM_WORD_SWITCH_COOLDOWN_MS 200         // Minimum gap before latching a different word (e.g. light -> on)
-#define VM_STITCH_TIMEOUT_MS       8000        // Max pause between device & action word (accounts for ~2.1s inference + 1s warmup)
+#define VM_STITCH_TIMEOUT_MS       10000       // Max pause between device & action word (from utterance start; ~8s after prompt)
 #define VM_INFERENCE_COOLDOWN_MS   1200        // Post-command lockout after emitting a stitched command
 
-// Microphone hardware gain
-#define VM_PDM_GAIN                80          // PDM mic gain: 80 = 0x50 (+20 dB hardware gain)
+// Microphone hardware gain (nRF52840 PDM: 40 = 0 dB, 0.5 dB/step; tunable live via G/g)
+#define VM_PDM_GAIN                68          // +14 dB (-6 dB vs 80 to prevent hard-clipping 32767 and preserve f/t consonants)
 
 #endif // VOICE_MODEL_H

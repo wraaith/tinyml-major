@@ -158,7 +158,7 @@ public:
             if (pendingDeviceLabel >= 0 && pendingDeviceLabel < VM_LABEL_COUNT) {
                 Serial.print(VM_LABELS[pendingDeviceLabel]);
             }
-            Serial.println("\" — reset.");
+            Serial.println("\" - reset.");
             reset();
         }
     }
@@ -195,7 +195,7 @@ public:
             Serial.print(VM_LABELS[labelIndex]);
             Serial.print("\" (");
             Serial.print((int)(confidence * 100));
-            Serial.print("%) — say \"on\" or \"off\" within ");
+            Serial.print("%) - say \"on\" or \"off\" within ");
             Serial.print(VM_STITCH_TIMEOUT_MS);
             Serial.println(" ms");
             return false;
@@ -229,7 +229,8 @@ public:
             Serial.print(VM_LABELS[labelIndex]);
             Serial.print("\" (");
             Serial.print((int)(confidence * 100));
-            Serial.println("%) — say \"light\" or \"fan\" first");
+            Serial.print("%) - say \"light\" or \"fan\" first");
+            Serial.println();
             return false;
         }
 

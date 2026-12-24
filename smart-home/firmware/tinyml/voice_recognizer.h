@@ -31,6 +31,7 @@
     typedef void (*ei_nn_yield_fn_t)(void);
     extern "C" uint8_t* ei_get_static_tensor_arena(void);
     extern "C" size_t   ei_get_static_tensor_arena_size(void);
+    extern "C" size_t   ei_get_static_arena_scratch_limit(void);
     extern "C" void     ei_set_nn_yield_cb(ei_nn_yield_fn_t cb);
 #endif
 
@@ -49,8 +50,22 @@ private:
     CommandStitcher stitcher;
     bool            initialized;
 
-    // Adjustable per-word confidence threshold (defaults to VM_CONFIDENCE_THRESHOLD)
+    // Adjustable per-word confidence threshold & PDM mic gain
     float           confidenceThreshold;
+    int             pdmGain;
+
+    // Persistent TFLite initialization (runs once in begin() instead of every utterance)
+    bool            modelInitialized;
+
+    // Adaptive ambient RMS noise floor & speech-centering state
+    float           noiseFloor;
+    bool            noiseFloorInit;
+    bool            speechPending;
+    int             pendingCenterSlices;
+    int16_t         lastTriggerPeak;
+    int16_t         lastTriggerRms;
+    int             lastTriggerThresh;
+    unsigned long   lastTriggerMs;
 
     // Post-command lockout (prevents trailing activations after a stitched command)
     unsigned long   lastCommandTime;
@@ -69,8 +84,9 @@ private:
     int8_t          featureRing[VM_NN_INPUT_FRAME_SIZE];
     size_t          featuresFilled;
 
-    // Rolling VAD peak tracking across all window slices (4 slices = 1.0s)
+    // Rolling VAD peak & RMS tracking across all window slices (4 slices = 1.0s)
     int16_t         recentPeaks[VM_SLICES_PER_WINDOW];
+    int16_t         recentRms[VM_SLICES_PER_WINDOW];
     int             peakIndex;
 
     // Latest ready stitched command
@@ -84,6 +100,7 @@ private:
         peakIndex = 0;
         for (int i = 0; i < VM_SLICES_PER_WINDOW; i++) {
             recentPeaks[i] = 0;
+            recentRms[i] = 0;
         }
     }
 
@@ -156,7 +173,37 @@ private:
     // quantizes straight into the 3,960 B int8 feature ring, frees the temporary buffer,
     // and then runs EON-compiled TFLite directly — avoiding run_classifier_continuous()'s
     // two simultaneous 15,840 B float feature matrices (~28 KB saved).
+    int getTriggerThreshold() const {
+        // RMS trigger: immune to 1-sample 32767 clicks; baseline 350 RMS catches normal speech at gain 68
+        int adaptive = static_cast<int>(noiseFloor * 1.55f);
+        return (adaptive > 350) ? adaptive : 350;
+    }
+
+    void updateNoiseFloor(int16_t sliceRms, bool isNoiseResult) {
+        if (!noiseFloorInit) {
+            noiseFloor = static_cast<float>(sliceRms);
+            if (noiseFloor < 150.0f) noiseFloor = 150.0f;
+            noiseFloorInit = true;
+            return;
+        }
+        float r = static_cast<float>(sliceRms);
+        if (isNoiseResult) {
+            // Pull floor up promptly when an inference confirms steady ambient noise/silence
+            if (r > noiseFloor) {
+                noiseFloor = noiseFloor * 0.4f + r * 0.6f;
+            }
+        } else if (r < noiseFloor) {
+            noiseFloor = noiseFloor * 0.7f + r * 0.3f;
+        } else if (r < noiseFloor * 1.50f) {
+            noiseFloor = noiseFloor * 0.92f + r * 0.08f;
+        }
+        if (noiseFloor < 150.0f) noiseFloor = 150.0f;
+        if (noiseFloor > 8000.0f) noiseFloor = 8000.0f;
+    }
+
     bool runLowMemInference(signal_t* signal,
+                            int16_t slicePeak,
+                            int16_t sliceRms,
                             int16_t vadPeak,
                             float outScores[VM_LABEL_COUNT],
                             bool& windowReady,
@@ -174,13 +221,16 @@ private:
         static constexpr size_t MAX_SLICE_FRAMES = 28;
         static constexpr size_t SLICE_BUF_LEN = MAX_SLICE_FRAMES * VM_NUM_FILTERS;
 
-        // Borrow the idle static tensor_arena (cleared by memset in tflite_learn_1199994_9_init())
-        // to avoid allocating 4,480 B on the tight heap during MFE extraction.
+        // Borrow the idle lower end of static tensor_arena (persistent OpData buffers live
+        // above current_location, verified >= sliceBufBytes) to avoid heap alloc during MFE.
         const size_t sliceBufBytes = SLICE_BUF_LEN * sizeof(float);
         bool borrowedArena = false;
         float* sliceBuf = nullptr;
         uint8_t* staticArena = ei_get_static_tensor_arena();
-        if (staticArena && ei_get_static_tensor_arena_size() >= sliceBufBytes) {
+        size_t safeLimit = modelInitialized
+            ? ei_get_static_arena_scratch_limit()
+            : ei_get_static_tensor_arena_size();
+        if (staticArena && safeLimit >= sliceBufBytes) {
             sliceBuf = reinterpret_cast<float*>(staticArena);
             memset(sliceBuf, 0, sliceBufBytes);
             borrowedArena = true;
@@ -232,55 +282,115 @@ private:
         if (!borrowedArena) ei_free(sliceBuf);
         dspMs = (micros() - dspStartUs) / 1000UL;
 
+        int16_t maxWindowRms = 0;
+        for (int i = 0; i < VM_SLICES_PER_WINDOW; i++) {
+            if (recentRms[i] > maxWindowRms) maxWindowRms = recentRms[i];
+        }
+
+        int triggerLevel = getTriggerThreshold();
+
         if (featuresFilled < VM_NN_INPUT_FRAME_SIZE) {
+            // Seed ambient RMS noise floor during warmup WITHOUT poisoning it on spoken commands
+            if (!noiseFloorInit || sliceRms < static_cast<int>(noiseFloor * 1.35f)) {
+                updateNoiseFloor(sliceRms, false);
+            }
             return true; // Still warming up initial 1.0 s window
         }
 
-        // Keep rolling feature ring intact while ignoring short non-speech blips.
-        // Skip invoking the ~2.1s MobileNetV2 NN during silence so BLE/Serial stay instant.
-        if (vadPeak < VM_MIN_SPEECH_PEAK) {
-            static unsigned long lastQuietLog = 0;
-            unsigned long now = millis();
-            if (debugMode && (now - lastQuietLog >= 1000UL)) {
-                lastQuietLog = now;
-                Serial.print("[VAD idle] Peak: ");
-                Serial.print(vadPeak);
-                Serial.print(" < ");
-                Serial.print(VM_MIN_SPEECH_PEAK);
-                Serial.print(" | DSP: ");
-                Serial.print(dspMs);
-                Serial.println("ms (BLE responsive)");
-            } else if (!debugMode && (now - lastQuietLog >= 3000UL)) {
-                lastQuietLog = now;
-                Serial.println("[Listening...] (Say \"light on\", \"light off\", \"fan on\", or \"fan off\")");
+        // RMS-based adaptive VAD + 1-slice speech centering:
+        //  1) Ignores 1-sample 32767 clicks and steady ambient room noise.
+        //  2) Waits 1 extra 250 ms slice after onset so "light"/"fan"/"off" sit centered in 1.0s MFE.
+        //  3) If a word ALREADY occurred during the 4-slice warmup (and slice 4 finished quiet),
+        //     fire immediately instead of discarding the word sitting inside featureRing!
+        if (!speechPending) {
+            bool currentTriggered = (sliceRms >= triggerLevel);
+            bool warmupTriggered  = (maxWindowRms >= triggerLevel);
+
+            if (!currentTriggered && !warmupTriggered) {
+                updateNoiseFloor(sliceRms, false);
+                static unsigned long lastQuietLog = 0;
+                unsigned long now = millis();
+                if (debugMode && (now - lastQuietLog >= 1000UL)) {
+                    lastQuietLog = now;
+                    Serial.print("[VAD idle] RMS: ");
+                    Serial.print(sliceRms);
+                    Serial.print(" / trig: ");
+                    Serial.print(triggerLevel);
+                    Serial.print(" (floor: ");
+                    Serial.print(static_cast<int>(noiseFloor));
+                    Serial.print(", peak: ");
+                    Serial.print(slicePeak);
+                    Serial.print(", gain: ");
+                    Serial.print(pdmGain);
+                    Serial.print(") | DSP: ");
+                    Serial.print(dspMs);
+                    Serial.println("ms");
+                } else if (!debugMode && (now - lastQuietLog >= 3000UL)) {
+                    lastQuietLog = now;
+                    if (stitcher.isWaitingForAction()) {
+                        Serial.print("[Listening for \"on\"/\"off\" after \"");
+                        Serial.print(VM_LABELS[stitcher.getPendingDeviceLabel()]);
+                        Serial.println("\"...]");
+                    } else {
+                        Serial.println("[Listening...] (Say \"light on\", \"light off\", \"fan on\", or \"fan off\")");
+                    }
+                }
+                return true;
             }
-            return true;
+
+            if (currentTriggered) {
+                // Speech onset detected on current slice - capture exactly 1 more 250 ms slice (N+1)
+                speechPending = true;
+                pendingCenterSlices = 0;
+                lastTriggerPeak = slicePeak;
+                lastTriggerRms = sliceRms;
+                lastTriggerThresh = triggerLevel;
+                lastTriggerMs = millis();
+                return true;
+            }
+
+            // Word already happened in warmup slices 1..3 and ended before slice 4 - infer now!
+            lastTriggerPeak = vadPeak;
+            lastTriggerRms = maxWindowRms;
+            lastTriggerThresh = triggerLevel;
+            lastTriggerMs = millis();
+        } else {
+            if (slicePeak > lastTriggerPeak) lastTriggerPeak = slicePeak;
+            if (sliceRms > lastTriggerRms) lastTriggerRms = sliceRms;
+            if (pendingCenterSlices > 0) {
+                pendingCenterSlices--;
+                return true;
+            }
+            speechPending = false;
         }
+        int16_t inferPeak = (vadPeak > lastTriggerPeak) ? vadPeak : lastTriggerPeak;
+        int16_t inferRms  = lastTriggerRms;
 
         windowReady = true;
-        Serial.print("[TinyML] Speech detected (Peak ");
-        Serial.print(vadPeak);
+        Serial.print("[TinyML] Speech detected (RMS ");
+        Serial.print(inferRms);
+        Serial.print(" / trig ");
+        Serial.print(triggerLevel);
+        Serial.print(", Peak ");
+        Serial.print(inferPeak);
+        if (inferPeak >= 32000) Serial.print(" CLIP!");
         Serial.println(") - inferring...");
         uint32_t nnStartUs = micros();
 
-        TfLiteStatus status = tflite_learn_1199994_9_init(&ei_aligned_calloc);
-        if (status != kTfLiteOk) {
-            tflite_learn_1199994_9_reset(&safeAlignedFree);
-            static unsigned long lastHeapLog = 0;
-            unsigned long now = millis();
-            if (now - lastHeapLog >= 5000UL) {
-                lastHeapLog = now;
-                printHeapStats("pre-arena OOM");
+        if (!modelInitialized) {
+            TfLiteStatus status = tflite_learn_1199994_9_init(&ei_aligned_calloc);
+            if (status != kTfLiteOk) {
+                tflite_learn_1199994_9_reset(&safeAlignedFree);
+                errMsg = "tflite_learn_1199994_9_init failed (out of SRAM for arena)";
+                return false;
             }
-            errMsg = "tflite_learn_1199994_9_init failed (out of SRAM for arena)";
-            return false;
+            modelInitialized = true;
         }
 
         TfLiteTensor inputTensor = {};
         if (tflite_learn_1199994_9_input(0, &inputTensor) != kTfLiteOk ||
             !inputTensor.data.int8 ||
             inputTensor.bytes != VM_NN_INPUT_FRAME_SIZE) {
-            tflite_learn_1199994_9_reset(&safeAlignedFree);
             errMsg = "tflite input tensor mismatch";
             return false;
         }
@@ -288,7 +398,6 @@ private:
         memcpy(inputTensor.data.int8, featureRing, VM_NN_INPUT_FRAME_SIZE);
 
         if (tflite_learn_1199994_9_invoke() != kTfLiteOk) {
-            tflite_learn_1199994_9_reset(&safeAlignedFree);
             errMsg = "tflite_learn_1199994_9_invoke failed";
             return false;
         }
@@ -297,7 +406,6 @@ private:
         if (tflite_learn_1199994_9_output(0, &outputTensor) != kTfLiteOk ||
             !outputTensor.data.int8 ||
             outputTensor.bytes < VM_LABEL_COUNT) {
-            tflite_learn_1199994_9_reset(&safeAlignedFree);
             errMsg = "tflite output tensor mismatch";
             return false;
         }
@@ -311,13 +419,24 @@ private:
             outScores[i] = (static_cast<int32_t>(outputTensor.data.int8[i]) - outZero) * outScale;
         }
 
-        tflite_learn_1199994_9_reset(&safeAlignedFree);
         nnMs = (micros() - nnStartUs) / 1000UL;
-        if (!debugMode) {
-            int topIdx = 0;
-            for (int i = 1; i < VM_LABEL_COUNT; i++) {
-                if (outScores[i] > outScores[topIdx]) topIdx = i;
+        int topIdx = 0;
+        int secondIdx = 1;
+        if (outScores[1] > outScores[0]) { topIdx = 1; secondIdx = 0; }
+        for (int i = 2; i < VM_LABEL_COUNT; i++) {
+            if (outScores[i] > outScores[topIdx]) {
+                secondIdx = topIdx;
+                topIdx = i;
+            } else if (outScores[i] > outScores[secondIdx]) {
+                secondIdx = i;
             }
+        }
+        // Auto-adapt ambient RMS noise floor if confirmed background noise or silence
+        if ((topIdx == VM_LABEL_BACKGROUND_NOISE || topIdx == VM_LABEL_SILENCE) &&
+            outScores[topIdx] >= 0.55f) {
+            updateNoiseFloor(inferRms, true);
+        }
+        if (!debugMode) {
             Serial.print("[TinyML] Done in ");
             Serial.print(nnMs);
             Serial.print("ms (DSP ");
@@ -326,6 +445,10 @@ private:
             Serial.print(VM_LABELS[topIdx]);
             Serial.print("\" ");
             Serial.print((int)(outScores[topIdx] * 100));
+            Serial.print("% | #2: \"");
+            Serial.print(VM_LABELS[secondIdx]);
+            Serial.print("\" ");
+            Serial.print((int)(outScores[secondIdx] * 100));
             Serial.println("%");
         }
         return true;
@@ -335,6 +458,16 @@ public:
     VoiceRecognizer()
         : initialized(false)
         , confidenceThreshold(VM_CONFIDENCE_THRESHOLD)
+        , pdmGain(VM_PDM_GAIN)
+        , modelInitialized(false)
+        , noiseFloor(300.0f)
+        , noiseFloorInit(false)
+        , speechPending(false)
+        , pendingCenterSlices(0)
+        , lastTriggerPeak(0)
+        , lastTriggerRms(0)
+        , lastTriggerThresh(350)
+        , lastTriggerMs(0)
         , lastCommandTime(0)
         , hasEmittedCommand(false)
         , lastWordLabel(-1)
@@ -364,7 +497,34 @@ public:
         AudioCapture::clearOverrun();
         stitcher.reset();
         confidenceThreshold = VM_CONFIDENCE_THRESHOLD;
+        pdmGain             = VM_PDM_GAIN;
+        noiseFloor          = 300.0f;
+        noiseFloorInit      = false;
+        speechPending       = false;
+        pendingCenterSlices = 0;
+        lastTriggerPeak     = 0;
+        lastTriggerRms      = 0;
+        lastTriggerThresh   = 350;
+        lastTriggerMs       = 0;
         clearPeaks();
+
+        // Initialize TFLite model ONCE at boot (avoids memset(126 KB) + 66 prepare()s per word)
+        if (!modelInitialized) {
+            uint32_t t0 = millis();
+            TfLiteStatus st = tflite_learn_1199994_9_init(&ei_aligned_calloc);
+            if (st == kTfLiteOk) {
+                modelInitialized = true;
+                Serial.print("[TinyML] Persistent NN init OK in ");
+                Serial.print(millis() - t0);
+                Serial.print("ms | MFE scratch limit: ");
+                Serial.print((unsigned long)ei_get_static_arena_scratch_limit());
+                Serial.println(" B");
+            } else {
+                tflite_learn_1199994_9_reset(&safeAlignedFree);
+                Serial.println("[TinyML] ERR: Persistent NN init failed!");
+                return false;
+            }
+        }
         lastCommandTime     = 0;
         hasEmittedCommand   = false;
         lastWordLabel       = -1;
@@ -383,6 +543,10 @@ public:
         if (initialized) {
             audioCapture.end();
             stitcher.reset();
+            if (modelInitialized) {
+                tflite_learn_1199994_9_reset(&safeAlignedFree);
+                modelInitialized = false;
+            }
             initialized = false;
         }
     }
@@ -407,6 +571,8 @@ public:
             if (featuresFilled >= VM_NN_INPUT_FRAME_SIZE) {
                 resetFeatureState();
                 clearPeaks();
+                speechPending = false;
+                pendingCenterSlices = 0;
 
                 static unsigned long lastOverrunWarnTime = 0;
                 unsigned long now = millis();
@@ -424,9 +590,12 @@ public:
         // Snapshot completed buffer index before clearing buf_ready
         audioCapture.beginSliceRead();
 
-        // Peak audio energy gate: measure signal volume in the slice and update rolling peak window
-        int16_t slicePeak = audioCapture.getSlicePeak();
+        // AC RMS + AC peak energy gate (strips DC mean and rejects 1-sample 32767 clicks)
+        int16_t slicePeak = 0;
+        int16_t sliceRms  = 0;
+        audioCapture.getSliceStats(slicePeak, sliceRms);
         recentPeaks[peakIndex] = slicePeak;
+        recentRms[peakIndex]   = sliceRms;
         peakIndex = (peakIndex + 1) % VM_SLICES_PER_WINDOW;
 
         int16_t vadPeak = 0;
@@ -444,7 +613,7 @@ public:
         uint32_t nnMs = 0;
         const char* errMsg = nullptr;
 
-        if (!runLowMemInference(&signal, vadPeak, rawScores, windowReady, dspMs, nnMs, errMsg)) {
+        if (!runLowMemInference(&signal, slicePeak, sliceRms, vadPeak, rawScores, windowReady, dspMs, nnMs, errMsg)) {
             static unsigned long lastErrTime = 0;
             unsigned long now = millis();
             if (now - lastErrTime >= 5000UL) {
@@ -455,14 +624,14 @@ public:
             return;
         }
 
-        // Wait until rolling quantized MFE buffer has filled initial 99 frames (1.0 s)
+        // Clear stale audio after inference so next word uses a clean contiguous 1.0 s window
         if (windowReady) {
-            // Long non-CMSIS-NN inference inevitably drops slices; clear stale audio so the
-            // next utterance gets a clean contiguous 1.0 s window instead of looping overrun resets.
             if (AudioCapture::hasOverrun()) {
                 AudioCapture::clearOverrun();
                 resetFeatureState();
                 clearPeaks();
+                speechPending = false;
+                pendingCenterSlices = 0;
             }
             processResult(rawScores, dspMs, nnMs, vadPeak, slicePeak);
         }
@@ -505,6 +674,21 @@ public:
 
     float getThreshold() const { return confidenceThreshold; }
 
+    void adjustGain(int delta) {
+        pdmGain += delta;
+        if (pdmGain < 10) pdmGain = 10;
+        if (pdmGain > 80) pdmGain = 80;
+        PDM.setGain(pdmGain);
+        noiseFloorInit = false; // Re-calibrate room noise floor at new gain
+        speechPending = false;
+        Serial.print("[TinyML] Adjusted PDM Mic Gain: ");
+        Serial.print(pdmGain);
+        Serial.println(" (re-calibrating noise floor)");
+    }
+
+    int getGain() const { return pdmGain; }
+    int getNoiseFloor() const { return static_cast<int>(noiseFloor); }
+
     void printThresholds() const {
         Serial.println("\n--- TinyML Voice Gating & Stitch Parameters (exp-33) ---");
         Serial.println("  Control Words:        \"fan\", \"light\", \"on\", \"off\"");
@@ -514,7 +698,10 @@ public:
         Serial.print("  Separation Margin:    "); Serial.print((int)(VM_MIN_SEPARATION_MARGIN * 100)); Serial.println("%");
         Serial.print("  Max Non-Command Sum:  "); Serial.print((int)(VM_MAX_NON_CMD_SUM * 100)); Serial.println("% (noise + random + silence)");
         Serial.print("  Random Cancel Gate:   "); Serial.print((int)(VM_RANDOM_CANCEL_THRESHOLD * 100)); Serial.println("%");
-        Serial.print("  VAD Energy Floor:     Peak >= "); Serial.println(VM_MIN_SPEECH_PEAK);
+        Serial.print("  VAD Energy Gate:      RMS adaptive trig: "); Serial.print(getTriggerThreshold());
+        Serial.print(" (floor: "); Serial.print(static_cast<int>(noiseFloor));
+        Serial.print(", Peak >= "); Serial.print(VM_MIN_SPEECH_PEAK); Serial.println(")");
+        Serial.print("  PDM Mic Gain:         "); Serial.print(pdmGain); Serial.println(" (live tune: G/g)");
         Serial.print("  Same-Word Debounce:   "); Serial.print(VM_SAME_WORD_COOLDOWN_MS); Serial.println(" ms");
         Serial.print("  Word-Switch Gap:      "); Serial.print(VM_WORD_SWITCH_COOLDOWN_MS); Serial.println(" ms");
         Serial.print("  Stitch Timeout:       "); Serial.print(VM_STITCH_TIMEOUT_MS); Serial.println(" ms");
@@ -529,9 +716,12 @@ private:
 
     void processResult(const float rawScores[VM_LABEL_COUNT], uint32_t dspMs, uint32_t nnMs, int16_t vadPeak, int16_t slicePeak) {
         unsigned long now = millis();
+        // Use the timestamp when speech triggered (not after 1.7s inference) so an action
+        // word spoken inside the stitch window never expires mid-inference.
+        unsigned long speechTime = (lastTriggerMs != 0) ? lastTriggerMs : now;
 
-        // Check stitch window timeout on every inference slice
-        stitcher.checkTimeout(now);
+        // Check stitch window timeout against when the word was actually spoken
+        stitcher.checkTimeout(speechTime);
 
         // Live debug stream (when toggled on with 'd' in Serial Monitor)
         if (debugMode) {
@@ -599,9 +789,9 @@ private:
         }
 
         // Multi-tier acceptance gates for individual control words ("fan", "light", "on", "off")
-        bool energyOk      = (vadPeak >= VM_MIN_SPEECH_PEAK);
+        bool energyOk      = (vadPeak >= VM_MIN_SPEECH_PEAK) || (lastTriggerRms >= lastTriggerThresh);
         bool confidenceOk  = (bestWordScore >= confidenceThreshold);
-        bool beatsNoise    = (bestWordScore > (noiseScore + 0.10f)) && (bestWordScore > (noiseScore * 2.0f));
+        bool beatsNoise    = (bestWordScore > (noiseScore + 0.15f));
         bool beatsRandom   = (bestWordScore > randomScore) && (bestWordScore > (randomScore * 1.5f));
         bool beatsSilence  = (bestWordScore > silenceScore) && (bestWordScore > (silenceScore * 1.5f));
         bool cleanSignal   = (nonCmdSum <= VM_MAX_NON_CMD_SUM);
@@ -625,10 +815,10 @@ private:
             lastWordTime  = now;
             hasHeardWord  = true;
 
-            // Feed validated word into the two-word command stitcher
+            // Feed validated word into the two-word command stitcher (timed from actual utterance start)
             ParsedCommand cmd;
             bool commandComplete = stitcher.feedWord(
-                bestWord, bestWordScore, now, confidenceThreshold, cmd
+                bestWord, bestWordScore, speechTime, confidenceThreshold, cmd
             );
 
             if (commandComplete) {
@@ -654,8 +844,8 @@ private:
             return;
         }
 
-        // Real-time hearing feedback & gate diagnostics for word tuning
-        if (bestWord >= 0 && bestWordScore >= 0.40f && (energyOk || debugMode) && (now - lastHeardTime > 600)) {
+        // Real-time hearing feedback & gate diagnostics for word tuning (lowered to 25% to reveal weak "off"/"fan" scores)
+        if (bestWord >= 0 && bestWordScore >= 0.25f && (energyOk || debugMode) && (now - lastHeardTime > 600)) {
             lastHeardTime = now;
             Serial.print(">>> [Candidate] \"");
             Serial.print(VM_LABELS[bestWord]);
@@ -726,6 +916,9 @@ public:
     static void printHeap(const char* tag) { (void)tag; }
     void adjustThreshold(float delta) { (void)delta; }
     float getThreshold() const { return 0.0f; }
+    void adjustGain(int delta) { (void)delta; }
+    int getGain() const { return 0; }
+    int getNoiseFloor() const { return 0; }
     void printThresholds() const {}
 };
 

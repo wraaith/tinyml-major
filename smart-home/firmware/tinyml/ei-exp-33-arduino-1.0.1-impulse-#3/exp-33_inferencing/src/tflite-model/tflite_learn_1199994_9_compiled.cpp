@@ -6152,6 +6152,15 @@ extern "C" size_t ei_get_static_tensor_arena_size(void) {
   return static_cast<size_t>(kTensorArenaSize);
 }
 
+// Bytes at the start of tensor_arena safe to borrow as MFE scratch while NN is idle
+// (persistent OpData buffers live above current_location, growing downward from the top).
+extern "C" size_t ei_get_static_arena_scratch_limit(void) {
+  if (!current_location || !tensor_arena || current_location < tensor_arena) {
+    return 0;
+  }
+  return static_cast<size_t>(current_location - tensor_arena);
+}
+
 TfLiteStatus tflite_learn_1199994_9_reset( void (*free_fnc)(void* ptr) ) {
   // Release operator-specific state allocated by registration init callbacks.
   for (size_t g = 0; g < 1; ++g) {

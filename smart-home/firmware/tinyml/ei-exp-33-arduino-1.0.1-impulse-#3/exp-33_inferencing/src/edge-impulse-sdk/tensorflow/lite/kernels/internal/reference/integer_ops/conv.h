@@ -114,64 +114,139 @@ inline void ConvPerChannel(
     const int in_batch_stride = input_height * in_row_stride;
 
     // Fast path for 1x1 pointwise convolutions (dominant cost in MobileNetV2).
-    // Computes 4 output channels simultaneously to reuse every input load 4x.
+    // Processes 2 output pixels x 2 output channels simultaneously to halve Flash
+    // weight reads (nRF52840 has no Flash data cache) with zero register spills.
     if (filter_height == 1 && filter_width == 1 &&
         pad_height == 0 && pad_width == 0 && groups == 1) {
-      int8_t* out_ptr = output_data;
+      const int in_x_step = stride_width * input_depth;
       for (int batch = 0; batch < batches; ++batch) {
         const int8_t* in_batch = input_data + batch * in_batch_stride;
         for (int out_y = 0; out_y < output_height; ++out_y) {
           const int8_t* in_row = in_batch + (out_y * stride_height) * in_row_stride;
-          for (int out_x = 0; out_x < output_width; ++out_x) {
-            const int8_t* in_pix = in_row + (out_x * stride_width) * input_depth;
+          int8_t* out_row = output_data + (batch * output_height + out_y) * output_width * output_depth;
+          int out_x = 0;
+          for (; out_x + 2 <= output_width; out_x += 2) {
+            const int8_t* in_p0 = in_row + out_x * in_x_step;
+            const int8_t* in_p1 = in_p0 + in_x_step;
+            int8_t* out_p0 = out_row + out_x * output_depth;
+            int8_t* out_p1 = out_p0 + output_depth;
             int out_c = 0;
-            for (; out_c + 4 <= output_depth; out_c += 4) {
+            for (; out_c + 2 <= output_depth; out_c += 2) {
               const int8_t* f0 = filter_data + (out_c + 0) * input_depth;
               const int8_t* f1 = filter_data + (out_c + 1) * input_depth;
-              const int8_t* f2 = filter_data + (out_c + 2) * input_depth;
-              const int8_t* f3 = filter_data + (out_c + 3) * input_depth;
-              int32_t acc0 = bias_data ? bias_data[out_c + 0] : 0;
-              int32_t acc1 = bias_data ? bias_data[out_c + 1] : 0;
-              int32_t acc2 = bias_data ? bias_data[out_c + 2] : 0;
-              int32_t acc3 = bias_data ? bias_data[out_c + 3] : 0;
+              const int32_t b0 = bias_data ? bias_data[out_c + 0] : 0;
+              const int32_t b1 = bias_data ? bias_data[out_c + 1] : 0;
+              int32_t a00 = b0, a01 = b1;
+              int32_t a10 = b0, a11 = b1;
+              int ic = 0;
+              for (; ic + 4 <= input_depth; ic += 4) {
+                int32_t x0 = ei_conv_load4(in_p0 + ic);
+                int32_t x0_02 = ei_conv_sxtab16(offset_pair, x0);
+                int32_t x0_13 = ei_conv_sxtab16_ror8(offset_pair, x0);
+
+                int32_t x1 = ei_conv_load4(in_p1 + ic);
+                int32_t x1_02 = ei_conv_sxtab16(offset_pair, x1);
+                int32_t x1_13 = ei_conv_sxtab16_ror8(offset_pair, x1);
+
+                int32_t w0 = ei_conv_load4(f0 + ic);
+                int32_t w0_02 = ei_conv_sxtb16(w0);
+                int32_t w0_13 = ei_conv_sxtb16_ror8(w0);
+                a00 = ei_conv_smlad(x0_02, w0_02, a00);
+                a00 = ei_conv_smlad(x0_13, w0_13, a00);
+                a10 = ei_conv_smlad(x1_02, w0_02, a10);
+                a10 = ei_conv_smlad(x1_13, w0_13, a10);
+
+                int32_t w1 = ei_conv_load4(f1 + ic);
+                int32_t w1_02 = ei_conv_sxtb16(w1);
+                int32_t w1_13 = ei_conv_sxtb16_ror8(w1);
+                a01 = ei_conv_smlad(x0_02, w1_02, a01);
+                a01 = ei_conv_smlad(x0_13, w1_13, a01);
+                a11 = ei_conv_smlad(x1_02, w1_02, a11);
+                a11 = ei_conv_smlad(x1_13, w1_13, a11);
+              }
+              for (; ic < input_depth; ++ic) {
+                int32_t iv0 = static_cast<int32_t>(in_p0[ic]) + input_offset;
+                int32_t iv1 = static_cast<int32_t>(in_p1[ic]) + input_offset;
+                int32_t fv0 = static_cast<int32_t>(f0[ic]);
+                int32_t fv1 = static_cast<int32_t>(f1[ic]);
+                a00 += fv0 * iv0; a10 += fv0 * iv1;
+                a01 += fv1 * iv0; a11 += fv1 * iv1;
+              }
+              const int32_t m0 = output_multiplier[out_c + 0];
+              const int32_t s0 = output_shift[out_c + 0];
+              const int32_t m1 = output_multiplier[out_c + 1];
+              const int32_t s1 = output_shift[out_c + 1];
+              int32_t v;
+              v = MultiplyByQuantizedMultiplier(a00, m0, s0) + output_offset;
+              out_p0[out_c + 0] = static_cast<int8_t>(v < output_activation_min ? output_activation_min : (v > output_activation_max ? output_activation_max : v));
+              v = MultiplyByQuantizedMultiplier(a10, m0, s0) + output_offset;
+              out_p1[out_c + 0] = static_cast<int8_t>(v < output_activation_min ? output_activation_min : (v > output_activation_max ? output_activation_max : v));
+              v = MultiplyByQuantizedMultiplier(a01, m1, s1) + output_offset;
+              out_p0[out_c + 1] = static_cast<int8_t>(v < output_activation_min ? output_activation_min : (v > output_activation_max ? output_activation_max : v));
+              v = MultiplyByQuantizedMultiplier(a11, m1, s1) + output_offset;
+              out_p1[out_c + 1] = static_cast<int8_t>(v < output_activation_min ? output_activation_min : (v > output_activation_max ? output_activation_max : v));
+            }
+            for (; out_c < output_depth; ++out_c) {
+              const int8_t* f0 = filter_data + out_c * input_depth;
+              int32_t a0 = bias_data ? bias_data[out_c] : 0;
+              int32_t a1 = a0;
+              int ic = 0;
+              for (; ic + 4 <= input_depth; ic += 4) {
+                int32_t w0 = ei_conv_load4(f0 + ic);
+                int32_t w0_02 = ei_conv_sxtb16(w0);
+                int32_t w0_13 = ei_conv_sxtb16_ror8(w0);
+                int32_t x0 = ei_conv_load4(in_p0 + ic);
+                int32_t x1 = ei_conv_load4(in_p1 + ic);
+                a0 = ei_conv_smlad(ei_conv_sxtab16(offset_pair, x0), w0_02, a0);
+                a0 = ei_conv_smlad(ei_conv_sxtab16_ror8(offset_pair, x0), w0_13, a0);
+                a1 = ei_conv_smlad(ei_conv_sxtab16(offset_pair, x1), w0_02, a1);
+                a1 = ei_conv_smlad(ei_conv_sxtab16_ror8(offset_pair, x1), w0_13, a1);
+              }
+              for (; ic < input_depth; ++ic) {
+                int32_t fv = static_cast<int32_t>(f0[ic]);
+                a0 += fv * (static_cast<int32_t>(in_p0[ic]) + input_offset);
+                a1 += fv * (static_cast<int32_t>(in_p1[ic]) + input_offset);
+              }
+              const int32_t m0 = output_multiplier[out_c];
+              const int32_t s0 = output_shift[out_c];
+              int32_t v;
+              v = MultiplyByQuantizedMultiplier(a0, m0, s0) + output_offset;
+              out_p0[out_c] = static_cast<int8_t>(v < output_activation_min ? output_activation_min : (v > output_activation_max ? output_activation_max : v));
+              v = MultiplyByQuantizedMultiplier(a1, m0, s0) + output_offset;
+              out_p1[out_c] = static_cast<int8_t>(v < output_activation_min ? output_activation_min : (v > output_activation_max ? output_activation_max : v));
+            }
+          }
+          for (; out_x < output_width; ++out_x) {
+            const int8_t* in_pix = in_row + out_x * in_x_step;
+            int8_t* out_ptr = out_row + out_x * output_depth;
+            int out_c = 0;
+            for (; out_c + 2 <= output_depth; out_c += 2) {
+              const int8_t* f0 = filter_data + (out_c + 0) * input_depth;
+              const int8_t* f1 = filter_data + (out_c + 1) * input_depth;
+              int32_t a0 = bias_data ? bias_data[out_c + 0] : 0;
+              int32_t a1 = bias_data ? bias_data[out_c + 1] : 0;
               int ic = 0;
               for (; ic + 4 <= input_depth; ic += 4) {
                 int32_t in4 = ei_conv_load4(in_pix + ic);
                 int32_t in02 = ei_conv_sxtab16(offset_pair, in4);
                 int32_t in13 = ei_conv_sxtab16_ror8(offset_pair, in4);
-
-                int32_t v0 = ei_conv_load4(f0 + ic);
-                acc0 = ei_conv_smlad(in02, ei_conv_sxtb16(v0), acc0);
-                acc0 = ei_conv_smlad(in13, ei_conv_sxtb16_ror8(v0), acc0);
-
-                int32_t v1 = ei_conv_load4(f1 + ic);
-                acc1 = ei_conv_smlad(in02, ei_conv_sxtb16(v1), acc1);
-                acc1 = ei_conv_smlad(in13, ei_conv_sxtb16_ror8(v1), acc1);
-
-                int32_t v2 = ei_conv_load4(f2 + ic);
-                acc2 = ei_conv_smlad(in02, ei_conv_sxtb16(v2), acc2);
-                acc2 = ei_conv_smlad(in13, ei_conv_sxtb16_ror8(v2), acc2);
-
-                int32_t v3 = ei_conv_load4(f3 + ic);
-                acc3 = ei_conv_smlad(in02, ei_conv_sxtb16(v3), acc3);
-                acc3 = ei_conv_smlad(in13, ei_conv_sxtb16_ror8(v3), acc3);
+                int32_t w0 = ei_conv_load4(f0 + ic);
+                a0 = ei_conv_smlad(in02, ei_conv_sxtb16(w0), a0);
+                a0 = ei_conv_smlad(in13, ei_conv_sxtb16_ror8(w0), a0);
+                int32_t w1 = ei_conv_load4(f1 + ic);
+                a1 = ei_conv_smlad(in02, ei_conv_sxtb16(w1), a1);
+                a1 = ei_conv_smlad(in13, ei_conv_sxtb16_ror8(w1), a1);
               }
               for (; ic < input_depth; ++ic) {
                 int32_t iv = static_cast<int32_t>(in_pix[ic]) + input_offset;
-                acc0 += static_cast<int32_t>(f0[ic]) * iv;
-                acc1 += static_cast<int32_t>(f1[ic]) * iv;
-                acc2 += static_cast<int32_t>(f2[ic]) * iv;
-                acc3 += static_cast<int32_t>(f3[ic]) * iv;
+                a0 += static_cast<int32_t>(f0[ic]) * iv;
+                a1 += static_cast<int32_t>(f1[ic]) * iv;
               }
-              int32_t a[4] = { acc0, acc1, acc2, acc3 };
-              for (int k = 0; k < 4; ++k) {
-                int32_t v = MultiplyByQuantizedMultiplier(
-                    a[k], output_multiplier[out_c + k], output_shift[out_c + k]);
-                v += output_offset;
-                if (v < output_activation_min) v = output_activation_min;
-                else if (v > output_activation_max) v = output_activation_max;
-                out_ptr[out_c + k] = static_cast<int8_t>(v);
-              }
+              int32_t v;
+              v = MultiplyByQuantizedMultiplier(a0, output_multiplier[out_c + 0], output_shift[out_c + 0]) + output_offset;
+              out_ptr[out_c + 0] = static_cast<int8_t>(v < output_activation_min ? output_activation_min : (v > output_activation_max ? output_activation_max : v));
+              v = MultiplyByQuantizedMultiplier(a1, output_multiplier[out_c + 1], output_shift[out_c + 1]) + output_offset;
+              out_ptr[out_c + 1] = static_cast<int8_t>(v < output_activation_min ? output_activation_min : (v > output_activation_max ? output_activation_max : v));
             }
             for (; out_c < output_depth; ++out_c) {
               const int8_t* f0 = filter_data + out_c * input_depth;
@@ -186,14 +261,9 @@ inline void ConvPerChannel(
               for (; ic < input_depth; ++ic) {
                 acc += static_cast<int32_t>(f0[ic]) * (static_cast<int32_t>(in_pix[ic]) + input_offset);
               }
-              acc = MultiplyByQuantizedMultiplier(
-                  acc, output_multiplier[out_c], output_shift[out_c]);
-              acc += output_offset;
-              if (acc < output_activation_min) acc = output_activation_min;
-              else if (acc > output_activation_max) acc = output_activation_max;
-              out_ptr[out_c] = static_cast<int8_t>(acc);
+              int32_t v = MultiplyByQuantizedMultiplier(acc, output_multiplier[out_c], output_shift[out_c]) + output_offset;
+              out_ptr[out_c] = static_cast<int8_t>(v < output_activation_min ? output_activation_min : (v > output_activation_max ? output_activation_max : v));
             }
-            out_ptr += output_depth;
           }
         }
       }
